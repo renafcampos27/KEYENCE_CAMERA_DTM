@@ -38,6 +38,7 @@ Friend NotInheritable Class KeyenceWorker
     Private ReadOnly _queue As New BlockingCollection(Of WorkItem)(
         New ConcurrentQueue(Of WorkItem)()
     )
+    Private ReadOnly _queueGate As New Object()
     Private ReadOnly _postToUi As Action(Of Action)
     Private ReadOnly _thread As Thread
     Private _reader As ReaderAccessor
@@ -99,24 +100,28 @@ Friend NotInheritable Class KeyenceWorker
     End Function
 
     Private Function Enqueue(item As WorkItem) As Boolean
-        If Interlocked.CompareExchange(_stopping, 0, 0) <> 0 Then Return False
+        SyncLock _queueGate
+            If Interlocked.CompareExchange(_stopping, 0, 0) <> 0 Then Return False
 
-        Try
-            Return _queue.TryAdd(item)
-        Catch ex As InvalidOperationException
-            Return False
-        End Try
+            Try
+                Return _queue.TryAdd(item)
+            Catch ex As InvalidOperationException
+                Return False
+            End Try
+        End SyncLock
     End Function
 
     ' Stop accepting work. Finish the in-flight SDK call, then prioritize LOFF.
     Friend Sub Shutdown()
         If Interlocked.Exchange(_stopping, 1) <> 0 Then Return
 
-        Try
-            _queue.CompleteAdding()
-        Catch ex As InvalidOperationException
-            ' Worker may have already stopped; UI has a bounded close timeout.
-        End Try
+        SyncLock _queueGate
+            Try
+                _queue.CompleteAdding()
+            Catch ex As InvalidOperationException
+                ' Worker may have already stopped; UI has a bounded close timeout.
+            End Try
+        End SyncLock
     End Sub
 
     Private Sub WorkerLoop()
@@ -213,10 +218,12 @@ Friend NotInheritable Class KeyenceWorker
             ' No concurrent producers should use a disposed BlockingCollection.
             ' Reject further work before disposing the queue.
             Interlocked.Exchange(_stopping, 1)
-            Try
-                _queue.Dispose()
-            Catch
-            End Try
+            SyncLock _queueGate
+                Try
+                    _queue.Dispose()
+                Catch
+                End Try
+            End SyncLock
         End Try
     End Sub
 
