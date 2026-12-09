@@ -42,6 +42,9 @@ Public Class Form1
     Private Const LongReconnectDelayMs As Integer = 5000
     Private Const MaxLonResyncAttempts As Integer = 2
     Private Const WorkerStallWarningMs As Integer = 15000
+    Private Const HeartbeatTimeoutMs As Integer = 20000
+    Private Const HeartbeatToken As String = "HeartBeat"
+    Private Const ShutdownTimeoutMs As Integer = 5000
 
     Private CurrentState As CameraState = CameraState.Disconnected
     Private NextActionAt As DateTime = DateTime.MinValue
@@ -53,6 +56,11 @@ Public Class Form1
     Private PendingReadData As String = String.Empty
     Private WorkerRequestAt As DateTime = DateTime.MinValue
     Private WorkerStallReported As Boolean = False
+    Private HeartbeatRequired As Boolean = False
+    Private HeartbeatSeen As Boolean = False
+    Private LastReaderActivityAt As Long
+    Private ShutdownStartedAt As Long
+    Private AllowFinalClose As Boolean = False
 
     ' Each TCP connection gets a new generation number. Data from an old
     ' connection is ignored after reconnecting.
@@ -69,10 +77,19 @@ Public Class Form1
         Try
             DataText.MaxLength = 32767
 
+            ' Opt in only after the reader's 5-second heartbeat is verified.
+            ' Native HeartBeat is filtered even when supervision is disabled.
+            Dim setting As String =
+                System.Configuration.ConfigurationManager.AppSettings("KeyenceHeartbeatRequired")
+            If Not String.IsNullOrWhiteSpace(setting) AndAlso
+               Not Boolean.TryParse(setting, HeartbeatRequired) Then
+                Throw New InvalidOperationException("Invalid KeyenceHeartbeatRequired setting.")
+            End If
+
             m_worker = New KeyenceWorker(
                 Sub(action As Action)
-                    If ClosingApplication OrElse Me.IsDisposed OrElse
-                       Not Me.IsHandleCreated Then Return
+                    ' Shutdown completion must still reach the UI while closing.
+                    If Me.IsDisposed OrElse Not Me.IsHandleCreated Then Return
 
                     Try
                         Me.BeginInvoke(action)
@@ -245,15 +262,22 @@ Public Class Form1
             ReaderConnected = False
             NextActionAt = DateTime.MinValue
 
+            CommandInProgress = False
+            PendingReadData = String.Empty
+            HeartbeatSeen = False
             InvalidateReaderGeneration()
-            If m_worker IsNot Nothing Then m_worker.TryDisconnect(ReaderGeneration)
+            If m_worker IsNot Nothing Then
+                If Not m_worker.TryDisconnect(ReaderGeneration, True) Then
+                    LogStatus("WARNING: reader disconnect/LOFF could not be queued.")
+                End If
+            End If
 
             NICcomboBox.Enabled = True
             SchBtn.Enabled = True
             comboBox1.Enabled = True
             TgrBtn.Enabled = False
 
-            LogStatus("Reader disconnected by user.")
+            LogStatus("Reader disconnect requested by user; waiting for worker.")
         End If
 
     End Sub
@@ -267,6 +291,8 @@ Public Class Form1
         ReaderConnected = False
         LonResyncAttempt = 0
         PendingReadData = String.Empty
+        HeartbeatSeen = False
+        LastReaderActivityAt = Stopwatch.GetTimestamp()
         WorkerRequestAt = DateTime.Now
         WorkerStallReported = False
 
@@ -293,6 +319,20 @@ Public Class Form1
 
         Dim cleanData As String = NormalizeReaderData(receivedData)
         If String.IsNullOrWhiteSpace(cleanData) Then Return
+
+        ' Native heartbeat is data-channel liveness, never a read result.
+        ' Data transmission can also restart the reader's heartbeat interval.
+        LastReaderActivityAt = Stopwatch.GetTimestamp()
+
+        If String.Equals(cleanData, HeartbeatToken, StringComparison.Ordinal) Then
+            If Not HeartbeatSeen Then
+                HeartbeatSeen = True
+                LogStatus(If(HeartbeatRequired,
+                             "First Keyence heartbeat received; supervision active.",
+                             "Keyence heartbeat received; supervision disabled by configuration."))
+            End If
+            Return
+        End If
 
         Dim upperData As String = cleanData.ToUpperInvariant()
 
@@ -349,7 +389,15 @@ Public Class Form1
         e As EventArgs
     ) Handles Timer1.Tick
 
-        If ClosingApplication Then Return
+        If ClosingApplication Then
+            If Not AllowFinalClose AndAlso
+               ElapsedMilliseconds(ShutdownStartedAt) >= ShutdownTimeoutMs Then
+
+                LogStatus("WARNING: shutdown timeout; LOFF/cleanup not confirmed.")
+                FinishClosing()
+            End If
+            Return
+        End If
 
         If CurrentState = CameraState.Connecting OrElse CommandInProgress Then
             If Not WorkerStallReported AndAlso
@@ -387,8 +435,16 @@ Public Class Form1
                     If Not IsActionDue() Then Return
                     AttemptReconnect()
 
+                Case CameraState.WaitingForRead
+                    ' Monitor communication only, not the absence of a label.
+                    If HeartbeatRequired AndAlso
+                       ElapsedMilliseconds(LastReaderActivityAt) >= HeartbeatTimeoutMs Then
+
+                        StartRecovery("No Keyence heartbeat/data for 20 seconds")
+                    End If
+
                 Case Else
-                    ' No watchdog: a legitimate read can take as long as needed.
+                    ' No read timeout or periodic LON/LOFF.
             End Select
         Catch ex As Exception
             LogStatus("State machine error: " + ex.Message)
@@ -399,7 +455,20 @@ Public Class Form1
 
     Private Sub WorkerOperationCompleted(result As KeyenceWorker.OperationResult)
 
+        If result.Kind = KeyenceWorker.OperationKind.Shutdown Then
+            If ClosingApplication AndAlso Not AllowFinalClose Then
+                ReportStopResult(result, "Shutdown")
+                FinishClosing()
+            End If
+            Return
+        End If
+
         If ClosingApplication OrElse result.Generation <> ReaderGeneration Then Return
+
+        If result.Kind = KeyenceWorker.OperationKind.Disconnect Then
+            If result.Purpose = "UserDisconnect" Then ReportStopResult(result, "Disconnect")
+            Return
+        End If
 
         If result.Kind = KeyenceWorker.OperationKind.Connect Then
             WorkerRequestAt = DateTime.MinValue
@@ -411,6 +480,12 @@ Public Class Form1
             End If
 
             ReaderConnected = True
+            LastReaderActivityAt = Stopwatch.GetTimestamp()
+            HeartbeatSeen = False
+            LogStatus(If(HeartbeatRequired,
+                         "Keyence heartbeat supervision active (20 s).",
+                         "Keyence heartbeat supervision disabled; HeartBeat messages still filtered."))
+
             RecoveryAttempt = 0
 
             NICcomboBox.Enabled = False
@@ -772,18 +847,63 @@ Public Class Form1
 
     End Sub
 
+    Private Function ElapsedMilliseconds(startedAt As Long) As Double
+        Return (Stopwatch.GetTimestamp() - startedAt) * 1000.0 / Stopwatch.Frequency
+    End Function
+
+    Private Sub ReportStopResult(result As KeyenceWorker.OperationResult, context As String)
+        If Not result.HadReader Then
+            LogStatus(context + ": no ReaderAccessor available for LOFF.")
+        ElseIf result.Failure IsNot Nothing Then
+            LogStatus(context + ": LOFF failed: " + result.Failure.Message)
+        Else
+            Dim response As String = NormalizeReaderData(result.Response)
+            Dim outcome As CommandOutcome = ClassifyCommandResponse(response)
+            LogStatus(context + ": LOFF -> " + outcome.ToString() +
+                      FormatCommandResponse(response) +
+                      "; physical OFF not independently verified.")
+        End If
+
+        If result.CleanupFailure IsNot Nothing Then
+            LogStatus(context + ": SDK cleanup failed: " + result.CleanupFailure.Message)
+        End If
+    End Sub
+
+    Private Sub FinishClosing()
+        If AllowFinalClose Then Return
+        AllowFinalClose = True
+        Close()
+    End Sub
+
     Private Sub Form1_FormClosing(
         sender As Object,
         e As FormClosingEventArgs
     ) Handles Me.FormClosing
 
+        If Not AllowFinalClose AndAlso m_worker IsNot Nothing Then
+            e.Cancel = True
+
+            If Not ClosingApplication Then
+                ClosingApplication = True
+                CurrentState = CameraState.Closing
+                InvalidateReaderGeneration()
+                ShutdownStartedAt = Stopwatch.GetTimestamp()
+
+                TgrBtn.Enabled = False
+                SchBtn.Enabled = False
+                SctBtn.Enabled = False
+                LogStatus("Closing: requesting LOFF and reader cleanup on worker.")
+
+                ' Keep the UI pumping messages until completion or deadline.
+                Timer1.Start()
+                m_worker.Shutdown()
+            End If
+            Return
+        End If
+
         ClosingApplication = True
         CurrentState = CameraState.Closing
         Timer1.Stop()
-        InvalidateReaderGeneration()
-
-        ' Never block the Windows Forms UI on the SDK while closing.
-        If m_worker IsNot Nothing Then m_worker.Shutdown()
 
         Try
             m_searcher.Stop()

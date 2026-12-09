@@ -22,6 +22,8 @@ Friend NotInheritable Class KeyenceWorker
         Public Purpose As String
         Public Response As String
         Public Failure As Exception
+        Public HadReader As Boolean
+        Public CleanupFailure As Exception
     End Class
 
     Private NotInheritable Class WorkItem
@@ -36,6 +38,7 @@ Friend NotInheritable Class KeyenceWorker
     Private ReadOnly _queue As New BlockingCollection(Of WorkItem)(
         New ConcurrentQueue(Of WorkItem)()
     )
+    Private ReadOnly _queueGate As New Object()
     Private ReadOnly _postToUi As Action(Of Action)
     Private ReadOnly _thread As Thread
     Private _reader As ReaderAccessor
@@ -66,10 +69,12 @@ Friend NotInheritable Class KeyenceWorker
         })
     End Function
 
-    Friend Function TryDisconnect(generation As Integer) As Boolean
+    Friend Function TryDisconnect(generation As Integer,
+                                  Optional stopTrigger As Boolean = False) As Boolean
         Return Enqueue(New WorkItem With {
             .Kind = OperationKind.Disconnect,
-            .Generation = generation
+            .Generation = generation,
+            .Purpose = If(stopTrigger, "UserDisconnect", String.Empty)
         })
     End Function
 
@@ -95,43 +100,35 @@ Friend NotInheritable Class KeyenceWorker
     End Function
 
     Private Function Enqueue(item As WorkItem) As Boolean
-        If Interlocked.CompareExchange(_stopping, 0, 0) <> 0 Then Return False
+        SyncLock _queueGate
+            If Interlocked.CompareExchange(_stopping, 0, 0) <> 0 Then Return False
 
-        Try
-            Return _queue.TryAdd(item)
-        Catch ex As InvalidOperationException
-            Return False
-        Catch ex As ObjectDisposedException
-            Return False
-        End Try
+            Try
+                Return _queue.TryAdd(item)
+            Catch ex As InvalidOperationException
+                Return False
+            End Try
+        End SyncLock
     End Function
 
-    ' Non-blocking shutdown: an SDK call stuck in native code must not freeze FormClosing.
-    ' Shutdown will run after already-queued work, on the same worker thread.
+    ' Stop accepting work. Finish the in-flight SDK call, then prioritize LOFF.
     Friend Sub Shutdown()
         If Interlocked.Exchange(_stopping, 1) <> 0 Then Return
 
-        Try
-            _queue.TryAdd(New WorkItem With {.Kind = OperationKind.Shutdown})
-            _queue.CompleteAdding()
-        Catch
-            ' The process is closing; do not wait for the SDK.
-        End Try
+        SyncLock _queueGate
+            Try
+                _queue.CompleteAdding()
+            Catch ex As InvalidOperationException
+                ' Worker may have already stopped; UI has a bounded close timeout.
+            End Try
+        End SyncLock
     End Sub
 
     Private Sub WorkerLoop()
         Try
             For Each item As WorkItem In _queue.GetConsumingEnumerable()
-                If item.Kind = OperationKind.Shutdown Then
-                    Try
-                        If _reader IsNot Nothing Then
-                            _reader.ExecCommand("LOFF")
-                        End If
-                    Catch
-                    End Try
-
-                    Exit For
-                End If
+                ' Do not execute queued LON/diagnostics after shutdown was requested.
+                If Interlocked.CompareExchange(_stopping, 0, 0) <> 0 Then Exit For
 
                 If item.Kind = OperationKind.ReaderData Then
                     Dim capturedItem As WorkItem = item
@@ -180,7 +177,11 @@ Friend NotInheritable Class KeyenceWorker
                             )
 
                         Case OperationKind.Disconnect
-                            CloseReader()
+                            If item.Purpose = "UserDisconnect" Then
+                                StopAndCloseReader(result)
+                            Else
+                                CloseReader()
+                            End If
 
                         Case OperationKind.Command
                             If _reader Is Nothing Then
@@ -202,12 +203,27 @@ Friend NotInheritable Class KeyenceWorker
             Dim failureMessage As String = ex.ToString()
             PostToUi(Sub() EmitWorkerFault(failureMessage))
         Finally
-            CloseReader()
+            If Interlocked.CompareExchange(_stopping, 0, 0) <> 0 Then
+                Dim shutdownResult As New OperationResult With {
+                    .Kind = OperationKind.Shutdown,
+                    .Purpose = "Shutdown",
+                    .Response = String.Empty
+                }
+                StopAndCloseReader(shutdownResult)
+                PostToUi(Sub() EmitOperationCompleted(shutdownResult))
+            Else
+                CloseReader()
+            End If
 
-            Try
-                _queue.Dispose()
-            Catch
-            End Try
+            ' No concurrent producers should use a disposed BlockingCollection.
+            ' Reject further work before disposing the queue.
+            Interlocked.Exchange(_stopping, 1)
+            SyncLock _queueGate
+                Try
+                    _queue.Dispose()
+                Catch
+                End Try
+            End SyncLock
         End Try
     End Sub
 
@@ -216,6 +232,7 @@ Friend NotInheritable Class KeyenceWorker
         Dim commands() As String = {"BUSYSTAT", "ERRSTAT", "RLOCK"}
 
         For Each command As String In commands
+            If Interlocked.CompareExchange(_stopping, 0, 0) <> 0 Then Exit For
             Try
                 If _reader Is Nothing Then
                     Throw New InvalidOperationException("Keyence reader is not connected.")
@@ -243,21 +260,38 @@ Friend NotInheritable Class KeyenceWorker
         PostToUi(Sub() EmitDiagnosticCompleted(capturedGeneration, messages))
     End Sub
 
-    Private Sub CloseReader()
-        Dim oldReader As ReaderAccessor = _reader
-        _reader = Nothing
-        If oldReader Is Nothing Then Return
+    Private Sub StopAndCloseReader(result As OperationResult)
+        result.HadReader = _reader IsNot Nothing
 
         Try
+            If result.HadReader Then result.Response = _reader.ExecCommand("LOFF")
+        Catch ex As Exception
+            result.Failure = ex
+        Finally
+            result.CleanupFailure = CloseReader()
+        End Try
+    End Sub
+
+    Private Function CloseReader() As Exception
+        Dim oldReader As ReaderAccessor = _reader
+        _reader = Nothing
+        If oldReader Is Nothing Then Return Nothing
+
+        Dim failure As Exception = Nothing
+        Try
             oldReader.Disconnect()
-        Catch
+        Catch ex As Exception
+            failure = ex
         End Try
 
         Try
             oldReader.Dispose()
-        Catch
+        Catch ex As Exception
+            If failure Is Nothing Then failure = ex
         End Try
-    End Sub
+
+        Return failure
+    End Function
 
     Private Sub EmitOperationCompleted(result As OperationResult)
         RaiseEvent OperationCompleted(result)
