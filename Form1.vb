@@ -1,8 +1,24 @@
 Imports Keyence.AutoID.SDK
 Imports System.IO
 Imports System.Text
+Imports System.Runtime.InteropServices
 
 Public Class Form1
+
+    <DllImport("user32.dll", ExactSpelling:=True)>
+    Private Shared Function GetForegroundWindow() As IntPtr
+    End Function
+
+    <DllImport("user32.dll", ExactSpelling:=True)>
+    Private Shared Function GetWindowThreadProcessId(hWnd As IntPtr,
+                                                     ByRef processId As UInteger) As UInteger
+    End Function
+
+    <DllImport("user32.dll", EntryPoint:="GetWindowTextW",
+               CharSet:=CharSet.Unicode, ExactSpelling:=True)>
+    Private Shared Function GetWindowText(hWnd As IntPtr, text As StringBuilder,
+                                          maxCount As Integer) As Integer
+    End Function
 
     Private Enum CameraState
         Disconnected
@@ -30,6 +46,9 @@ Public Class Form1
     Private m_nicList As List(Of NicSearchResult) = New List(Of NicSearchResult)()
 
     Private LastValue As String = "Nothing"
+    Private DtmTargetProcess As String = String.Empty
+    Private DtmTargetWindowTitle As String = String.Empty
+    Private TransferInProgress As Boolean = False
 
     Private Const DefaultNetworkCardIP As String = "192.168.100.99"
     Private Const DefaultKeyenceReaderIP As String = "192.168.100.100"
@@ -76,6 +95,18 @@ Public Class Form1
 
         Try
             DataText.MaxLength = 32767
+
+            DtmTargetProcess = If(
+                System.Configuration.ConfigurationManager.AppSettings("DtmTargetProcess"),
+                String.Empty).Trim()
+            DtmTargetWindowTitle = If(
+                System.Configuration.ConfigurationManager.AppSettings("DtmTargetWindowTitle"),
+                String.Empty).Trim()
+
+            If String.IsNullOrWhiteSpace(DtmTargetProcess) OrElse
+               String.IsNullOrWhiteSpace(DtmTargetWindowTitle) Then
+                LogStatus("WARNING: DTM transfer disabled until target process and exact window title are configured.")
+            End If
 
             ' Opt in only after the reader's 5-second heartbeat is verified.
             ' Native HeartBeat is filtered even when supervision is disabled.
@@ -370,8 +401,8 @@ Public Class Form1
             Return
         End If
 
-        If CommandInProgress Then
-            LogStatus("Manual trigger request ignored: command already pending.")
+        If CommandInProgress OrElse CurrentState = CameraState.ProcessingRead Then
+            LogStatus("Manual trigger request ignored: read cycle or command already pending.")
             Return
         End If
 
@@ -486,8 +517,7 @@ Public Class Form1
                          "Keyence heartbeat supervision active (20 s).",
                          "Keyence heartbeat supervision disabled; HeartBeat messages still filtered."))
 
-            RecoveryAttempt = 0
-
+            ' A TCP connection alone does not prove that reading recovered.
             NICcomboBox.Enabled = False
             SchBtn.Enabled = False
             comboBox1.Enabled = False
@@ -547,7 +577,6 @@ Public Class Form1
                     Case CommandOutcome.Success
                         CurrentState = CameraState.WaitingForRead
                         NextActionAt = DateTime.MinValue
-                        RecoveryAttempt = 0
                         LonResyncAttempt = 0
                         LogStatus("LON accepted by reader; waiting for a label.")
 
@@ -556,7 +585,6 @@ Public Class Form1
                         ' Do not delay the read cycle with diagnostic commands.
                         CurrentState = CameraState.WaitingForRead
                         NextActionAt = DateTime.MinValue
-                        RecoveryAttempt = 0
                         LonResyncAttempt = 0
                         LogStatus("LON sent without acknowledgement; trigger state UNCONFIRMED.")
 
@@ -587,9 +615,12 @@ Public Class Form1
 
     Private Sub CompleteReaderCycle(loffOutcome As CommandOutcome)
 
+        Dim cycleGeneration As Integer = ReaderGeneration
         Dim cleanData As String = PendingReadData
         PendingReadData = String.Empty
         Dim upperData As String = cleanData.ToUpperInvariant()
+        Dim readConfirmed As Boolean = IsValidDtm(cleanData) OrElse
+            upperData = "ERROR" OrElse upperData = "4552524F52"
 
         Try
             If IsValidDtm(cleanData) Then
@@ -604,6 +635,10 @@ Public Class Form1
             LogStatus("Web transfer error: " + ex.Message)
         End Try
 
+        ' SendWait can pump UI messages. Never revive a disconnected/closed session.
+        If ClosingApplication OrElse cycleGeneration <> ReaderGeneration OrElse
+           CurrentState <> CameraState.ProcessingRead Then Return
+
         If loffOutcome = CommandOutcome.ExceptionThrown OrElse
            loffOutcome = CommandOutcome.UnexpectedResponse Then
 
@@ -612,6 +647,13 @@ Public Class Form1
             If loffOutcome = CommandOutcome.NoResponse OrElse
                loffOutcome = CommandOutcome.ExplicitFailure Then
                 LogStatus("LOFF OFF state not independently confirmed; continuing normal cycle.")
+            End If
+
+            ' Actual read data (including ERROR) proves the read channel responded.
+            ' Reset only after that cycle has completed without a fatal LOFF outcome.
+            If readConfirmed AndAlso RecoveryAttempt > 0 Then
+                RecoveryAttempt = 0
+                LogStatus("Reader recovery verified by completed read cycle; retry counter reset.")
             End If
 
             ScheduleTriggerOnAfterOffDelay()
@@ -829,9 +871,86 @@ Public Class Form1
         Return Not String.IsNullOrWhiteSpace(value) AndAlso value.Length >= MinimumDtmLength
     End Function
 
+    ' Escape the SendKeys grammar in one pass; reject embedded control characters.
+    Private Shared Function EscapeSendKeysText(value As String) As String
+        Dim escaped As New StringBuilder(value.Length)
+        For Each ch As Char In value
+            If Char.IsControl(ch) Then
+                Throw New ArgumentException("DTM contains an unsupported control character.")
+            End If
+
+            Select Case ch
+                Case "+"c, "^"c, "%"c, "~"c, "("c, ")"c, "["c, "]"c, "{"c, "}"c
+                    escaped.Append("{"c).Append(ch).Append("}"c)
+                Case Else
+                    escaped.Append(ch)
+            End Select
+        Next
+        Return escaped.ToString()
+    End Function
+
+    ' Validate the foreground browser window, not the DOM/input field.
+    ' Never change focus or send to an unconfigured target.
+    Private Function TryGetDtmTarget(ByRef window As IntPtr,
+                                     ByRef processId As UInteger) As Boolean
+        window = IntPtr.Zero
+        processId = 0
+
+        If String.IsNullOrWhiteSpace(DtmTargetProcess) OrElse
+           String.IsNullOrWhiteSpace(DtmTargetWindowTitle) Then Return False
+
+        Dim foreground As IntPtr = GetForegroundWindow()
+        If foreground = IntPtr.Zero Then Return False
+
+        Dim pid As UInteger
+        If GetWindowThreadProcessId(foreground, pid) = 0 OrElse
+           pid = 0 OrElse pid > CUInt(Integer.MaxValue) Then Return False
+
+        Try
+            Using target As Process = Process.GetProcessById(CInt(pid))
+                If Not String.Equals(target.ProcessName, DtmTargetProcess,
+                                     StringComparison.OrdinalIgnoreCase) Then Return False
+            End Using
+
+            Dim title As New StringBuilder(1024)
+            Dim length As Integer = GetWindowText(foreground, title, title.Capacity)
+            If length <= 0 OrElse length >= title.Capacity - 1 Then Return False
+            If Not String.Equals(title.ToString(), DtmTargetWindowTitle,
+                                 StringComparison.Ordinal) Then Return False
+
+            If GetForegroundWindow() <> foreground Then Return False
+            window = foreground
+            processId = pid
+            Return True
+        Catch ex As Exception
+            ' A window/process can disappear between the Win32 calls.
+            Return False
+        End Try
+    End Function
+
+    Private Function SendToDtmTarget(keys As String, expectedWindow As IntPtr,
+                                     expectedProcessId As UInteger,
+                                     generation As Integer) As Boolean
+        If ClosingApplication OrElse generation <> ReaderGeneration OrElse
+           Not ReaderConnected OrElse CurrentState <> CameraState.ProcessingRead Then Return False
+
+        Dim currentWindow As IntPtr
+        Dim currentProcessId As UInteger
+        If Not TryGetDtmTarget(currentWindow, currentProcessId) OrElse
+           currentWindow <> expectedWindow OrElse
+           currentProcessId <> expectedProcessId Then
+
+            LogStatus("DTM transfer stopped: configured destination is not the active window.")
+            Return False
+        End If
+
+        SendKeys.SendWait(keys)
+        Return True
+    End Function
+
     Public Sub EnviarComoTeclado(valorKeyence As String)
 
-        If String.IsNullOrWhiteSpace(valorKeyence) Then Return
+        If String.IsNullOrWhiteSpace(valorKeyence) OrElse TransferInProgress Then Return
 
         Dim cleanValue As String = valorKeyence.Trim()
         If cleanValue.Length < MinimumDtmLength Then Return
@@ -841,16 +960,38 @@ Public Class Form1
             Return
         End If
 
-        If CheckBox2.Checked Then
-            SendKeys.SendWait("^a")
-            SendKeys.SendWait("{DEL}")
+        ' Validate the entire payload before any destructive keyboard action.
+        Dim escapedValue As String = EscapeSendKeysText(cleanValue)
+        Dim targetWindow As IntPtr
+        Dim targetProcessId As UInteger
+        If Not TryGetDtmTarget(targetWindow, targetProcessId) Then
+            LogStatus("DTM transfer blocked: configure and focus the exact destination window.")
+            Return
         End If
 
-        SendKeys.SendWait(cleanValue)
-        SendKeys.SendWait("{ENTER}")
+        Dim transferGeneration As Integer = ReaderGeneration
+        TransferInProgress = True
+        Try
+            If CheckBox2.Checked Then
+                If Not SendToDtmTarget("^a", targetWindow, targetProcessId,
+                                       transferGeneration) Then Return
+                If Not SendToDtmTarget("{DEL}", targetWindow, targetProcessId,
+                                       transferGeneration) Then Return
+            End If
 
-        LastValue = cleanValue
-        LogStatus("DTM sent to the web field: " + cleanValue)
+            If Not SendToDtmTarget(escapedValue, targetWindow, targetProcessId,
+                                   transferGeneration) Then Return
+            If Not SendToDtmTarget("{ENTER}", targetWindow, targetProcessId,
+                                   transferGeneration) Then Return
+
+            ' No server acknowledgement exists with keyboard emulation.
+            If Not ClosingApplication AndAlso transferGeneration = ReaderGeneration Then
+                LastValue = cleanValue
+                LogStatus("DTM keystrokes dispatched; web submission not confirmed: " + cleanValue)
+            End If
+        Finally
+            TransferInProgress = False
+        End Try
 
     End Sub
 
