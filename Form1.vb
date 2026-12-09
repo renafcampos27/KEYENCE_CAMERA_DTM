@@ -57,7 +57,7 @@ Public Class Form1
     Private WorkerRequestAt As DateTime = DateTime.MinValue
     Private WorkerStallReported As Boolean = False
     Private HeartbeatRequired As Boolean = False
-    Private HeartbeatMonitoringActive As Boolean = False
+    Private HeartbeatSeen As Boolean = False
     Private LastReaderActivityAt As Long
     Private ShutdownStartedAt As Long
     Private AllowFinalClose As Boolean = False
@@ -77,8 +77,8 @@ Public Class Form1
         Try
             DataText.MaxLength = 32767
 
-            ' False: arm supervision after the first native heartbeat.
-            ' True: require heartbeat/data from the beginning of each connection.
+            ' Opt in only after the reader's 5-second heartbeat is verified.
+            ' Native HeartBeat is filtered even when supervision is disabled.
             Dim setting As String =
                 System.Configuration.ConfigurationManager.AppSettings("KeyenceHeartbeatRequired")
             If Not String.IsNullOrWhiteSpace(setting) AndAlso
@@ -264,9 +264,13 @@ Public Class Form1
 
             CommandInProgress = False
             PendingReadData = String.Empty
-            HeartbeatMonitoringActive = False
+            HeartbeatSeen = False
             InvalidateReaderGeneration()
-            If m_worker IsNot Nothing Then m_worker.TryDisconnect(ReaderGeneration, True)
+            If m_worker IsNot Nothing Then
+                If Not m_worker.TryDisconnect(ReaderGeneration, True) Then
+                    LogStatus("WARNING: reader disconnect/LOFF could not be queued.")
+                End If
+            End If
 
             NICcomboBox.Enabled = True
             SchBtn.Enabled = True
@@ -287,7 +291,7 @@ Public Class Form1
         ReaderConnected = False
         LonResyncAttempt = 0
         PendingReadData = String.Empty
-        HeartbeatMonitoringActive = HeartbeatRequired
+        HeartbeatSeen = False
         LastReaderActivityAt = Stopwatch.GetTimestamp()
         WorkerRequestAt = DateTime.Now
         WorkerStallReported = False
@@ -321,9 +325,11 @@ Public Class Form1
         LastReaderActivityAt = Stopwatch.GetTimestamp()
 
         If String.Equals(cleanData, HeartbeatToken, StringComparison.Ordinal) Then
-            If Not HeartbeatMonitoringActive Then
-                HeartbeatMonitoringActive = True
-                LogStatus("Keyence heartbeat received; Ethernet supervision active.")
+            If Not HeartbeatSeen Then
+                HeartbeatSeen = True
+                LogStatus(If(HeartbeatRequired,
+                             "First Keyence heartbeat received; supervision active.",
+                             "Keyence heartbeat received; supervision disabled by configuration."))
             End If
             Return
         End If
@@ -431,7 +437,7 @@ Public Class Form1
 
                 Case CameraState.WaitingForRead
                     ' Monitor communication only, not the absence of a label.
-                    If HeartbeatMonitoringActive AndAlso
+                    If HeartbeatRequired AndAlso
                        ElapsedMilliseconds(LastReaderActivityAt) >= HeartbeatTimeoutMs Then
 
                         StartRecovery("No Keyence heartbeat/data for 20 seconds")
@@ -475,9 +481,10 @@ Public Class Form1
 
             ReaderConnected = True
             LastReaderActivityAt = Stopwatch.GetTimestamp()
-            LogStatus(If(HeartbeatMonitoringActive,
+            HeartbeatSeen = False
+            LogStatus(If(HeartbeatRequired,
                          "Keyence heartbeat supervision active (20 s).",
-                         "Keyence heartbeat supervision awaiting first HeartBeat."))
+                         "Keyence heartbeat supervision disabled; HeartBeat messages still filtered."))
 
             RecoveryAttempt = 0
 
