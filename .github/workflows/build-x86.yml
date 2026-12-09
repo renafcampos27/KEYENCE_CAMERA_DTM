@@ -1,0 +1,38 @@
+name: Build VB.NET x86
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - '**.vb'
+      - '**.vbproj'
+      - '**.sln'
+      - '**.resx'
+      - 'App.config'
+      - 'SDK/**'
+      - 'bin/x86/AppToControlKeyenceReader/*.dll'
+      - '.github/workflows/build-x86.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile Release x86 with strict type checking
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $installation = & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -property installationPath
+          if (-not $installation) { throw 'Visual Studio MSBuild not found.' }
+          $msbuild = Join-Path $installation 'MSBuild\Current\Bin\MSBuild.exe'
+          if (-not (Test-Path $msbuild)) { throw "MSBuild not found: $msbuild" }
+          & $msbuild FirstStepApp.sln /t:Rebuild /p:Configuration=Release /p:Platform=x86 /p:OptionStrict=On /m:1 /nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
