@@ -295,6 +295,11 @@ Public Class Form1
            generation <> SearchGeneration OrElse
            CurrentState <> CameraState.Disconnected Then Return
 
+        If ElapsedMilliseconds(SearchStartedAt) >= ReaderSearchTimeoutMs Then
+            FinishReaderSearch("Reader search timed out.", False)
+            Return
+        End If
+
         If String.IsNullOrWhiteSpace(ipAddress) Then Return
 
         Dim cleanIp As String = ipAddress.Trim()
