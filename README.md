@@ -32,4 +32,8 @@ msbuild FirstStepApp.sln /t:Rebuild /p:Configuration=Release /p:Platform=x86 "/p
 
 O caminho acima é um exemplo; substituir pela pasta real das quatro DLLs ou omitir o parâmetro para usar a ordem de selecção anterior. O executável novo fica em `bin/x86/Release`. Os binários `bin/`, `obj/` e `.vs/` não são código-fonte. As DLLs de terceiros exigem verificação de licença antes de redistribuição; obter o SDK em https://www.keyence.com/support/user/barcode/sr-x/program/.
 
+## Manutenção dos logs
+
+O ficheiro `KeyenceTrigger.log` continua na pasta do executável. A rotação ocorre antes de uma nova entrada ultrapassar 5 MiB. São conservados três arquivos (`.1` mais recente, `.2` e `.3` mais antigo), além do ficheiro activo. O limite normal total é 20 MiB; ficheiros antigos já maiores do que o limite são preservados até saírem da retenção. Entradas excepcionais acima de 65536 caracteres são truncadas com indicação explícita. A escrita permanece tolerante a falhas de disco/permissões; essas falhas podem impedir o registo. A pasta deve ser gravável e os logs podem conter identificadores de produção.
+
 > Estado: código em desenvolvimento; deve ser validado com o leitor real antes de utilização em produção.
