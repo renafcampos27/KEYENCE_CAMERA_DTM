@@ -42,6 +42,9 @@ Friend NotInheritable Class KeyenceWorker
     Private ReadOnly _postToUi As Action(Of Action)
     Private ReadOnly _thread As Thread
     Private _reader As ReaderAccessor
+    ' Requested generation is published by the UI; reader generation is worker-owned.
+    Private _requestedGeneration As Integer = 0
+    Private _readerGeneration As Integer = -1
     Private _stopping As Integer = 0
 
     Friend Event OperationCompleted(result As OperationResult)
@@ -60,6 +63,16 @@ Friend NotInheritable Class KeyenceWorker
         _thread.SetApartmentState(ApartmentState.STA)
         _thread.Start()
     End Sub
+
+    ' Invalidate queued work immediately without waiting for a blocked SDK call.
+    Friend Sub SetRequestedGeneration(generation As Integer)
+        Interlocked.Exchange(_requestedGeneration, generation)
+    End Sub
+
+    Private Function IsCurrentGeneration(generation As Integer) As Boolean
+        Return Interlocked.CompareExchange(_stopping, 0, 0) = 0 AndAlso
+               Interlocked.CompareExchange(_requestedGeneration, 0, 0) = generation
+    End Function
 
     Friend Function TryConnect(ipAddress As String, generation As Integer) As Boolean
         Return Enqueue(New WorkItem With {
@@ -102,6 +115,8 @@ Friend NotInheritable Class KeyenceWorker
     Private Function Enqueue(item As WorkItem) As Boolean
         SyncLock _queueGate
             If Interlocked.CompareExchange(_stopping, 0, 0) <> 0 Then Return False
+            If item.Kind <> OperationKind.Disconnect AndAlso
+               Not IsCurrentGeneration(item.Generation) Then Return False
 
             Try
                 Return _queue.TryAdd(item)
@@ -130,7 +145,17 @@ Friend NotInheritable Class KeyenceWorker
                 ' Do not execute queued LON/diagnostics after shutdown was requested.
                 If Interlocked.CompareExchange(_stopping, 0, 0) <> 0 Then Exit For
 
+                ' Disconnect is a cleanup barrier for older readers, not a read command.
+                ' A manual LOFF must not be lost if a new connection was requested.
+                If item.Kind = OperationKind.Disconnect Then
+                    If _reader IsNot Nothing AndAlso
+                       _readerGeneration >= item.Generation Then Continue For
+                ElseIf Not IsCurrentGeneration(item.Generation) Then
+                    Continue For
+                End If
+
                 If item.Kind = OperationKind.ReaderData Then
+                    If _readerGeneration <> item.Generation Then Continue For
                     Dim capturedItem As WorkItem = item
                     PostToUi(Sub()
                                  EmitTextReceived(
@@ -156,11 +181,20 @@ Friend NotInheritable Class KeyenceWorker
                 Try
                     Select Case item.Kind
                         Case OperationKind.Connect
+                            If Not IsCurrentGeneration(item.Generation) Then Continue For
                             CloseReader()
+                            ' Cleanup may take time; recheck before opening a new reader.
+                            If Not IsCurrentGeneration(item.Generation) Then Continue For
 
                             Dim reader As New ReaderAccessor()
                             _reader = reader
+                            _readerGeneration = item.Generation
                             reader.IpAddress = item.IpAddress
+
+                            If Not IsCurrentGeneration(item.Generation) Then
+                                CloseReader()
+                                Continue For
+                            End If
 
                             Dim connectionGeneration As Integer = item.Generation
                             reader.Connect(
@@ -184,10 +218,12 @@ Friend NotInheritable Class KeyenceWorker
                             End If
 
                         Case OperationKind.Command
-                            If _reader Is Nothing Then
-                                Throw New InvalidOperationException("Keyence reader is not connected.")
+                            If _reader Is Nothing OrElse _readerGeneration <> item.Generation Then
+                                Throw New InvalidOperationException("Keyence reader is not connected for this generation.")
                             End If
 
+                            ' Recheck at the SDK boundary, without holding a lock across the call.
+                            If Not IsCurrentGeneration(item.Generation) Then Continue For
                             result.Response = _reader.ExecCommand(item.Command)
                     End Select
 
@@ -232,12 +268,13 @@ Friend NotInheritable Class KeyenceWorker
         Dim commands() As String = {"BUSYSTAT", "ERRSTAT", "RLOCK"}
 
         For Each command As String In commands
-            If Interlocked.CompareExchange(_stopping, 0, 0) <> 0 Then Exit For
+            If Not IsCurrentGeneration(item.Generation) Then Exit For
             Try
-                If _reader Is Nothing Then
-                    Throw New InvalidOperationException("Keyence reader is not connected.")
+                If _reader Is Nothing OrElse _readerGeneration <> item.Generation Then
+                    Throw New InvalidOperationException("Keyence reader is not connected for this generation.")
                 End If
 
+                If Not IsCurrentGeneration(item.Generation) Then Exit For
                 Dim response As String = _reader.ExecCommand(command)
                 If String.IsNullOrWhiteSpace(response) Then
                     output.Add("DIAG " + command + " -> no response | " + item.Purpose)
@@ -251,7 +288,9 @@ Friend NotInheritable Class KeyenceWorker
                     End If
                 End If
             Catch ex As Exception
-                output.Add("DIAG " + command + " failed: " + ex.Message)
+                output.Add("DIAG " + command + " failed: " + ex.Message +
+                           "; remaining diagnostics skipped.")
+                Exit For
             End Try
         Next
 
@@ -275,6 +314,7 @@ Friend NotInheritable Class KeyenceWorker
     Private Function CloseReader() As Exception
         Dim oldReader As ReaderAccessor = _reader
         _reader = Nothing
+        _readerGeneration = -1
         If oldReader Is Nothing Then Return Nothing
 
         Dim failure As Exception = Nothing
