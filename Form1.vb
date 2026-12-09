@@ -552,7 +552,8 @@ Public Class Form1
                         LogStatus("LON accepted by reader; waiting for a label.")
 
                     Case CommandOutcome.NoResponse
-                        LogReaderDiagnostics("LON without response")
+                        ' A disabled trigger acknowledgement is normal on some readers.
+                        ' Do not delay the read cycle with diagnostic commands.
                         CurrentState = CameraState.WaitingForRead
                         NextActionAt = DateTime.MinValue
                         RecoveryAttempt = 0
@@ -562,8 +563,11 @@ Public Class Form1
                     Case CommandOutcome.ExplicitFailure,
                          CommandOutcome.UnexpectedResponse
 
-                        LogReaderDiagnostics("LON rejected or unexpected response")
                         LonResyncAttempt += 1
+                        ' One diagnostic snapshot per failed LON retry sequence.
+                        If LonResyncAttempt = 1 Then
+                            LogReaderDiagnostics("LON rejected or unexpected response")
+                        End If
 
                         If LonResyncAttempt <= MaxLonResyncAttempts Then
                             CurrentState = CameraState.SynchronizingOff
@@ -802,6 +806,9 @@ Public Class Form1
 
     Private Sub InvalidateReaderGeneration()
         ReaderGeneration += 1
+        If m_worker IsNot Nothing Then
+            m_worker.SetRequestedGeneration(ReaderGeneration)
+        End If
     End Sub
 
 
