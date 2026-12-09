@@ -7,12 +7,29 @@ Aplicação Windows Forms VB.NET (`FirstStepAppV2`) para integração de leitor 
 - `FirstStepApp.sln` — solução do Visual Studio
 - `FirstStepApp.vbproj` — projeto VB.NET (.NET Framework)
 - `Form1.vb` — lógica da aplicação e controlo do trigger
+- `KeyenceWorker.vb` — fila serializada de comandos e ligação ao SDK
 - `Form1.Designer.vb`, `Form1.resx` — interface Windows Forms
 - `My Project/` — ficheiros de configuração e recursos
 - `App.config` — configuração da aplicação
 
 ## Compilação
 
-Abrir `FirstStepApp.sln` no Visual Studio para Windows; selecionar **x86**. O projeto original referencia DLLs do SDK KEYENCE x86 através de caminhos locais, pelo que poderá ser necessário ajustar `HintPath` e instalar/obter o SDK oficial KEYENCE. Os binários `bin/`, `obj/` e `.vs/` não são código-fonte, e as DLLs de terceiros exigem verificação de licença antes da redistribuição pública.
+Abrir `FirstStepApp.sln` no Visual Studio para Windows, com a carga de trabalho de desenvolvimento .NET para desktop e o targeting pack .NET Framework 4.8. Selecionar **Release | x86**. As configurações Any CPU e x64 foram removidas para evitar incompatibilidades com o SDK.
+
+As quatro DLLs (Communication, Keyence.AutoID.SDK, VncClientControlCommon e VncClientControlCommonLib) são resolvidas pela propriedade MSBuild `KeyenceSdkDir`. Ordem de selecção:
+
+1. Caminho explícito fornecido ao MSBuild (ou variável de ambiente `KeyenceSdkDir` definida antes de iniciar o Visual Studio).
+2. Pasta `SDK/x86` na raiz do projecto, se existir.
+3. Pasta de distribuição existente `bin/x86/AppToControlKeyenceReader`, apenas enquanto as DLLs aí estiverem disponíveis.
+
+Usar sempre um conjunto coerente de DLLs do SDK x86 licenciado. Não é necessário alterar manualmente cada HintPath. Se alguma DLL estiver ausente, a compilação termina com erro explícito.
+
+Na Developer PowerShell for Visual Studio:
+
+```powershell
+msbuild FirstStepApp.sln /t:Rebuild /p:Configuration=Release /p:Platform=x86 "/p:KeyenceSdkDir=C:\SDK\x86"
+```
+
+O caminho acima é um exemplo; substituir pela pasta real das quatro DLLs ou omitir o parâmetro para usar a ordem de selecção anterior. O executável novo fica em `bin/x86/Release`. Os binários `bin/`, `obj/` e `.vs/` não são código-fonte. As DLLs de terceiros exigem verificação de licença antes de redistribuição; obter o SDK em https://www.keyence.com/support/user/barcode/sr-x/program/.
 
 > Estado: código em desenvolvimento; deve ser validado com o leitor real antes de utilização em produção.

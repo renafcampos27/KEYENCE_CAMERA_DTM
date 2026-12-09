@@ -3,7 +3,12 @@
   <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
   <PropertyGroup>
     <Configuration Condition=" '$(Configuration)' == '' ">Debug</Configuration>
-    <Platform Condition=" '$(Platform)' == '' ">AnyCPU</Platform>
+    <Platform Condition=" '$(Platform)' == '' ">x86</Platform>
+    <PlatformTarget>x86</PlatformTarget>
+    <!-- Prefer an explicitly supplied SDK directory, then a local SDK installation. -->
+    <KeyenceSdkDir Condition="'$(KeyenceSdkDir)' == '' And Exists('$(MSBuildProjectDirectory)\SDK\x86')">$(MSBuildProjectDirectory)\SDK\x86</KeyenceSdkDir>
+    <!-- Existing distribution folder is independent of Debug/Release build outputs. -->
+    <KeyenceSdkDir Condition="'$(KeyenceSdkDir)' == ''">$(MSBuildProjectDirectory)\bin\x86\AppToControlKeyenceReader</KeyenceSdkDir>
     <ProjectGuid>{CB9185EA-0E16-4744-B517-A9E4055C464D}</ProjectGuid>
     <OutputType>WinExe</OutputType>
     <StartupObject>FirstStepApp.My.MyApplication</StartupObject>
@@ -14,31 +19,6 @@
     <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
     <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
     <TargetFrameworkProfile />
-  </PropertyGroup>
-  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|AnyCPU' ">
-    <PlatformTarget>AnyCPU</PlatformTarget>
-    <DebugSymbols>true</DebugSymbols>
-    <DebugType>full</DebugType>
-    <DefineDebug>true</DefineDebug>
-    <DefineTrace>true</DefineTrace>
-    <OutputPath>bin\Debug\</OutputPath>
-    <DocumentationFile>FirstStepApp.xml</DocumentationFile>
-    <NoWarn>42016,41999,42017,42018,42019,42032,42036,42020,42021,42022</NoWarn>
-    <Prefer32Bit>true</Prefer32Bit>
-    <UseWinFormsOutOfProcDesigner>True</UseWinFormsOutOfProcDesigner>
-    <PreferNativeArm64>false</PreferNativeArm64>
-  </PropertyGroup>
-  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|AnyCPU' ">
-    <PlatformTarget>AnyCPU</PlatformTarget>
-    <DebugType>pdbonly</DebugType>
-    <DefineDebug>false</DefineDebug>
-    <DefineTrace>true</DefineTrace>
-    <Optimize>true</Optimize>
-    <OutputPath>bin\Release\</OutputPath>
-    <DocumentationFile>FirstStepApp.xml</DocumentationFile>
-    <NoWarn>42016,41999,42017,42018,42019,42032,42036,42020,42021,42022</NoWarn>
-    <Prefer32Bit>false</Prefer32Bit>
-    <UseWinFormsOutOfProcDesigner>True</UseWinFormsOutOfProcDesigner>
   </PropertyGroup>
   <PropertyGroup>
     <OptionExplicit>On</OptionExplicit>
@@ -52,31 +32,6 @@
   <PropertyGroup>
     <OptionInfer>On</OptionInfer>
   </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)' == 'Debug|x64'">
-    <DebugSymbols>true</DebugSymbols>
-    <DefineDebug>true</DefineDebug>
-    <DefineTrace>true</DefineTrace>
-    <OutputPath>bin\x64\Debug\</OutputPath>
-    <DocumentationFile>FirstStepApp.xml</DocumentationFile>
-    <NoWarn>42016,41999,42017,42018,42019,42032,42036,42020,42021,42022</NoWarn>
-    <DebugType>full</DebugType>
-    <PlatformTarget>x64</PlatformTarget>
-    <CodeAnalysisRuleSet>MinimumRecommendedRules.ruleset</CodeAnalysisRuleSet>
-    <Prefer32Bit>true</Prefer32Bit>
-    <UseWinFormsOutOfProcDesigner>True</UseWinFormsOutOfProcDesigner>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)' == 'Release|x64'">
-    <DefineTrace>true</DefineTrace>
-    <OutputPath>bin\x64\Release\</OutputPath>
-    <DocumentationFile>FirstStepApp.xml</DocumentationFile>
-    <Optimize>true</Optimize>
-    <NoWarn>42016,41999,42017,42018,42019,42032,42036,42020,42021,42022</NoWarn>
-    <DebugType>pdbonly</DebugType>
-    <PlatformTarget>x64</PlatformTarget>
-    <CodeAnalysisRuleSet>MinimumRecommendedRules.ruleset</CodeAnalysisRuleSet>
-    <Prefer32Bit>true</Prefer32Bit>
-    <UseWinFormsOutOfProcDesigner>True</UseWinFormsOutOfProcDesigner>
-  </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)' == 'Debug|x86'">
     <DebugSymbols>true</DebugSymbols>
     <DefineDebug>true</DefineDebug>
@@ -87,7 +42,7 @@
     <DebugType>full</DebugType>
     <PlatformTarget>x86</PlatformTarget>
     <CodeAnalysisRuleSet>MinimumRecommendedRules.ruleset</CodeAnalysisRuleSet>
-    <Prefer32Bit>true</Prefer32Bit>
+    <Prefer32Bit>false</Prefer32Bit>
     <UseWinFormsOutOfProcDesigner>True</UseWinFormsOutOfProcDesigner>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)' == 'Release|x86'">
@@ -99,15 +54,17 @@
     <DebugType>pdbonly</DebugType>
     <PlatformTarget>x86</PlatformTarget>
     <CodeAnalysisRuleSet>MinimumRecommendedRules.ruleset</CodeAnalysisRuleSet>
-    <Prefer32Bit>true</Prefer32Bit>
+    <Prefer32Bit>false</Prefer32Bit>
     <UseWinFormsOutOfProcDesigner>True</UseWinFormsOutOfProcDesigner>
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="Communication">
-      <HintPath>..\..\..\..\..\SDK\x86\Communication.dll</HintPath>
+      <HintPath>$(KeyenceSdkDir)\Communication.dll</HintPath>
+      <Private>True</Private>
     </Reference>
     <Reference Include="Keyence.AutoID.SDK">
-      <HintPath>..\..\..\..\..\SDK\x86\Keyence.AutoID.SDK.dll</HintPath>
+      <HintPath>$(KeyenceSdkDir)\Keyence.AutoID.SDK.dll</HintPath>
+      <Private>True</Private>
     </Reference>
     <Reference Include="System" />
     <Reference Include="System.Configuration" />
@@ -121,10 +78,12 @@
     <Reference Include="System.Data.DataSetExtensions" />
     <Reference Include="System.Net.Http" />
     <Reference Include="VncClientControlCommon">
-      <HintPath>..\..\..\..\..\SDK\x86\VncClientControlCommon.dll</HintPath>
+      <HintPath>$(KeyenceSdkDir)\VncClientControlCommon.dll</HintPath>
+      <Private>True</Private>
     </Reference>
     <Reference Include="VncClientControlCommonLib">
-      <HintPath>..\..\..\..\..\SDK\x86\VncClientControlCommonLib.dll</HintPath>
+      <HintPath>$(KeyenceSdkDir)\VncClientControlCommonLib.dll</HintPath>
+      <Private>True</Private>
     </Reference>
   </ItemGroup>
   <ItemGroup>
@@ -189,6 +148,13 @@
     <None Include="App.config" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.VisualBasic.targets" />
+  <Target Name="ValidateKeyenceBuild" BeforeTargets="PrepareForBuild" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Error Condition="'$(Platform)' != 'x86' Or '$(PlatformTarget)' != 'x86'" Text="The Keyence application must be built for x86. Select Debug|x86 or Release|x86." />
+    <Error Condition="!Exists('$(KeyenceSdkDir)\Communication.dll')" Text="Missing Communication.dll in $(KeyenceSdkDir). Install the licensed Keyence x86 SDK and set KeyenceSdkDir." />
+    <Error Condition="!Exists('$(KeyenceSdkDir)\Keyence.AutoID.SDK.dll')" Text="Missing Keyence.AutoID.SDK.dll in $(KeyenceSdkDir). Install the licensed Keyence x86 SDK and set KeyenceSdkDir." />
+    <Error Condition="!Exists('$(KeyenceSdkDir)\VncClientControlCommon.dll')" Text="Missing VncClientControlCommon.dll in $(KeyenceSdkDir). Install the licensed Keyence x86 SDK and set KeyenceSdkDir." />
+    <Error Condition="!Exists('$(KeyenceSdkDir)\VncClientControlCommonLib.dll')" Text="Missing VncClientControlCommonLib.dll in $(KeyenceSdkDir). Install the licensed Keyence x86 SDK and set KeyenceSdkDir." />
+  </Target>
   <!-- To modify your build process, add your task inside one of the targets below and uncomment it. 
        Other similar extension points exist, see Microsoft.Common.targets.
   <Target Name="BeforeBuild">
