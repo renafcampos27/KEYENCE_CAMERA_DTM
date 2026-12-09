@@ -94,6 +94,12 @@ Public Class Form1
     ' connection is ignored after reconnecting.
     Private ReaderGeneration As Integer = 0
 
+    Private Const MaxLogFileBytes As Long = 5L * 1024L * 1024L
+    Private Const LogArchiveCount As Integer = 3
+    Private Const MaxLogMessageChars As Integer = 65536
+    Private Shared ReadOnly LogWriteGate As New Object()
+    Private Shared ReadOnly LogEncoding As New UTF8Encoding(False)
+
     Private ReadOnly LogFilePath As String =
         Path.Combine(Application.StartupPath, "KeyenceTrigger.log")
 
@@ -1193,15 +1199,44 @@ Public Class Form1
     Private Sub SafeWriteLog(message As String)
 
         Try
-            File.AppendAllText(
-                LogFilePath,
-                message + Environment.NewLine,
-                Encoding.UTF8
-            )
+            AppendRotatingLog(LogFilePath, message)
         Catch
             ' Logging must never stop trigger control.
         End Try
 
+    End Sub
+
+    ' Keep the current log plus three archives. Rotate before an append exceeds
+    ' the byte limit. Existing oversized legacy logs are preserved as archives.
+    Private Shared Sub AppendRotatingLog(logPath As String, message As String)
+        Dim record As String = If(message, String.Empty)
+        If record.Length > MaxLogMessageChars Then
+            record = record.Substring(0, MaxLogMessageChars) & " [TRUNCATED]"
+        End If
+        record &= Environment.NewLine
+        Dim recordBytes As Long = CLng(LogEncoding.GetByteCount(record))
+
+        SyncLock LogWriteGate
+            If File.Exists(logPath) AndAlso
+               New FileInfo(logPath).Length > MaxLogFileBytes - recordBytes Then
+
+                Dim oldest As String = logPath & "." &
+                    LogArchiveCount.ToString(Globalization.CultureInfo.InvariantCulture)
+                If File.Exists(oldest) Then File.Delete(oldest)
+
+                For archive As Integer = LogArchiveCount - 1 To 1 Step -1
+                    Dim source As String = logPath & "." &
+                        archive.ToString(Globalization.CultureInfo.InvariantCulture)
+                    Dim destination As String = logPath & "." &
+                        (archive + 1).ToString(Globalization.CultureInfo.InvariantCulture)
+                    If File.Exists(source) Then File.Move(source, destination)
+                Next
+
+                File.Move(logPath, logPath & ".1")
+            End If
+
+            File.AppendAllText(logPath, record, LogEncoding)
+        End SyncLock
     End Sub
 
 End Class
