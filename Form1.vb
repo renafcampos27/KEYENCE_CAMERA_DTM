@@ -45,7 +45,16 @@ Public Class Form1
     Private m_searcher As ReaderSearcher = New ReaderSearcher()
     Private m_nicList As List(Of NicSearchResult) = New List(Of NicSearchResult)()
 
-    Private LastValue As String = "Nothing"
+    Private LastValue As String = String.Empty
+    Private LastDtmDispatchAt As Long
+    Private LastDtmTargetWindow As IntPtr
+    Private LastDtmTargetProcessId As UInteger
+    Private DtmDuplicateWindowMs As Integer = 2000
+
+    Private SearchActive As Boolean = False
+    Private SearchGeneration As Integer = 0
+    Private SearchStartedAt As Long
+    Private Const ReaderSearchTimeoutMs As Integer = 5000
     Private DtmTargetProcess As String = String.Empty
     Private DtmTargetWindowTitle As String = String.Empty
     Private TransferInProgress As Boolean = False
@@ -95,6 +104,20 @@ Public Class Form1
 
         Try
             DataText.MaxLength = 32767
+
+            Dim duplicateSetting As String =
+                System.Configuration.ConfigurationManager.AppSettings("DtmDuplicateWindowMs")
+            Dim duplicateMs As Integer
+            If Not String.IsNullOrWhiteSpace(duplicateSetting) Then
+                If Integer.TryParse(duplicateSetting, duplicateMs) AndAlso
+                   duplicateMs >= 0 AndAlso duplicateMs <= 60000 Then
+                    DtmDuplicateWindowMs = duplicateMs
+                Else
+                    LogStatus("WARNING: invalid DtmDuplicateWindowMs; using 2000 ms.")
+                End If
+            End If
+            CheckBox1.Text = "Block rapid duplicate DTM (" +
+                             DtmDuplicateWindowMs.ToString() + " ms)"
 
             DtmTargetProcess = If(
                 System.Configuration.ConfigurationManager.AppSettings("DtmTargetProcess"),
@@ -149,15 +172,16 @@ Public Class Form1
             Timer1.Stop()
             Timer1.Interval = MainTimerIntervalMs
 
-            LoadNetworkCards()
             Timer1.Start()
+            LoadNetworkCards()
 
             If NICcomboBox.SelectedItem IsNot Nothing AndAlso
                NICcomboBox.SelectedItem.ToString() = DefaultNetworkCardIP Then
 
                 SchBtn.PerformClick()
             Else
-                LogStatus("Default network card not found: " + DefaultNetworkCardIP)
+                LogStatus("Default network card not found: " + DefaultNetworkCardIP +
+                          ". Select a network card or press Search to refresh.")
             End If
 
         Catch ex As Exception
@@ -168,24 +192,31 @@ Public Class Form1
 
     Private Sub LoadNetworkCards()
 
+        Dim previousIp As String = If(NICcomboBox.SelectedItem Is Nothing,
+                                      String.Empty, NICcomboBox.SelectedItem.ToString())
+
         NICcomboBox.Items.Clear()
+        m_nicList = New List(Of NicSearchResult)()
         m_nicList = m_searcher.ListUpNic()
 
         If m_nicList Is Nothing OrElse m_nicList.Count = 0 Then
-            Throw New InvalidOperationException("No network cards were found.")
+            LogStatus("No network cards found. Press Search to refresh.")
+            Return
         End If
 
         Dim defaultIndex As Integer = -1
+        Dim previousIndex As Integer = -1
 
         For i As Integer = 0 To m_nicList.Count - 1
             NICcomboBox.Items.Add(m_nicList(i).NicIpAddr)
 
-            If m_nicList(i).NicIpAddr = DefaultNetworkCardIP Then
-                defaultIndex = i
-            End If
+            If m_nicList(i).NicIpAddr = DefaultNetworkCardIP Then defaultIndex = i
+            If m_nicList(i).NicIpAddr = previousIp Then previousIndex = i
         Next
 
-        If defaultIndex >= 0 Then
+        If previousIndex >= 0 Then
+            NICcomboBox.SelectedIndex = previousIndex
+        ElseIf defaultIndex >= 0 Then
             NICcomboBox.SelectedIndex = defaultIndex
         Else
             NICcomboBox.SelectedIndex = 0
@@ -198,57 +229,72 @@ Public Class Form1
         e As EventArgs
     ) Handles SchBtn.Click
 
-        Try
-            If ClosingApplication Then Return
-            If m_searcher.IsSearching Then Return
+        If ClosingApplication OrElse SearchActive OrElse SctBtn.Checked OrElse
+           CurrentState <> CameraState.Disconnected Then Return
 
+        NICcomboBox.Enabled = False
+        SchBtn.Enabled = False
+        SctBtn.Enabled = False
+        comboBox1.Enabled = False
+        comboBox1.Items.Clear()
+
+        Try
+            ' Never overlap searches, including a previous SDK Stop failure.
+            If m_searcher.IsSearching Then m_searcher.Stop()
+            If m_searcher.IsSearching Then
+                Throw New InvalidOperationException("Previous reader search is still running.")
+            End If
+
+            ' Refresh NICs so a cable/adapter added after startup can be found.
+            LoadNetworkCards()
             If m_nicList Is Nothing OrElse
                NICcomboBox.SelectedIndex < 0 OrElse
                NICcomboBox.SelectedIndex >= m_nicList.Count Then
 
-                LogStatus("No valid network card selected.")
+                FinishReaderSearch("No valid network card selected.", False)
                 Return
             End If
 
             m_searcher.SelectedNicSearchResult =
                 m_nicList(NICcomboBox.SelectedIndex)
 
-            NICcomboBox.Enabled = False
-            SchBtn.Enabled = False
-            SctBtn.Enabled = False
-            comboBox1.Items.Clear()
+            SearchGeneration += 1
+            Dim thisSearch As Integer = SearchGeneration
+            SearchStartedAt = Stopwatch.GetTimestamp()
+            SearchActive = True
 
-            LogStatus("Searching for Keyence reader...")
-            m_searcher.Start(AddressOf ReaderDetectedAction)
+            LogStatus("Searching for Keyence reader (5 s timeout)...")
+            m_searcher.Start(
+                Sub(result As ReaderSearchResult) ReaderDetectedAction(result, thisSearch)
+            )
 
         Catch ex As Exception
-            LogStatus("Reader search error: " + ex.Message)
-            NICcomboBox.Enabled = True
-            SchBtn.Enabled = True
+            FinishReaderSearch("Reader search error: " + ex.Message, False)
         End Try
 
     End Sub
 
-    Private Sub ReaderDetectedAction(result As ReaderSearchResult)
+    Private Sub ReaderDetectedAction(result As ReaderSearchResult, generation As Integer)
 
-        If ClosingApplication Then Return
-        If result Is Nothing Then Return
-        If Not IsHandleCreated OrElse IsDisposed Then Return
+        If result Is Nothing OrElse Not IsHandleCreated OrElse IsDisposed Then Return
 
         Try
             BeginInvoke(
-                New Action(Of String)(AddressOf SearchListUp),
-                result.IpAddress
+                New Action(Of String, Integer)(AddressOf SearchListUp),
+                result.IpAddress, generation
             )
-        Catch
-            ' The form can be closing while the search callback is running.
+        Catch ex As InvalidOperationException
+            ' Form is closing.
         End Try
 
     End Sub
 
-    Private Sub SearchListUp(ipAddress As String)
+    Private Sub SearchListUp(ipAddress As String, generation As Integer)
 
-        If ClosingApplication Then Return
+        If ClosingApplication OrElse Not SearchActive OrElse
+           generation <> SearchGeneration OrElse
+           CurrentState <> CameraState.Disconnected Then Return
+
         If String.IsNullOrWhiteSpace(ipAddress) Then Return
 
         Dim cleanIp As String = ipAddress.Trim()
@@ -259,18 +305,45 @@ Public Class Form1
 
         If cleanIp = DefaultKeyenceReaderIP Then
             comboBox1.SelectedItem = cleanIp
-            SctBtn.Enabled = True
-
-            Try
-                If m_searcher.IsSearching Then m_searcher.Stop()
-            Catch
-                ' Search stop is not critical after the target reader was found.
-            End Try
-
-            If Not SctBtn.Checked Then
-                SctBtn.Checked = True
-            End If
+            FinishReaderSearch("Default Keyence reader found: " + cleanIp, True)
         End If
+
+    End Sub
+
+    Private Sub FinishReaderSearch(message As String, autoConnect As Boolean)
+
+        ' Invalidate pending callbacks BEFORE calling SDK Stop.
+        SearchActive = False
+        SearchGeneration += 1
+        Dim stopped As Boolean = False
+
+        Try
+            If m_searcher.IsSearching Then m_searcher.Stop()
+            stopped = Not m_searcher.IsSearching
+        Catch ex As Exception
+            LogStatus("Reader search stop failed: " + ex.Message)
+        End Try
+
+        If ClosingApplication OrElse CurrentState <> CameraState.Disconnected Then Return
+
+        NICcomboBox.Enabled = True
+        SchBtn.Enabled = True
+        comboBox1.Enabled = True
+        SctBtn.Enabled = stopped AndAlso comboBox1.Items.Count > 0
+
+        If comboBox1.SelectedIndex < 0 AndAlso comboBox1.Items.Count > 0 Then
+            comboBox1.SelectedIndex = 0
+        End If
+
+        LogStatus(message + " Readers found: " + comboBox1.Items.Count.ToString() +
+                  If(stopped, ".", ". Search stop not confirmed; press Search to retry."))
+
+        ' Preserve automatic connection ONLY for the known production IP.
+        ' Other detected readers require an explicit ReaderSelect click.
+        If stopped AndAlso autoConnect AndAlso
+           comboBox1.SelectedItem IsNot Nothing AndAlso
+           comboBox1.SelectedItem.ToString() = DefaultKeyenceReaderIP AndAlso
+           Not SctBtn.Checked Then SctBtn.Checked = True
 
     End Sub
 
@@ -282,6 +355,7 @@ Public Class Form1
         If ClosingApplication Then Return
 
         If SctBtn.Checked Then
+            If SearchActive OrElse CurrentState <> CameraState.Disconnected Then Return
             If comboBox1.SelectedItem Is Nothing Then
                 SctBtn.Checked = False
                 Return
@@ -318,6 +392,9 @@ Public Class Form1
         If ClosingApplication Then Return
 
         CurrentState = CameraState.Connecting
+        NICcomboBox.Enabled = False
+        SchBtn.Enabled = False
+        comboBox1.Enabled = False
         CommandInProgress = False
         ReaderConnected = False
         LonResyncAttempt = 0
@@ -427,6 +504,13 @@ Public Class Form1
                 LogStatus("WARNING: shutdown timeout; LOFF/cleanup not confirmed.")
                 FinishClosing()
             End If
+            Return
+        End If
+
+        If SearchActive AndAlso
+           ElapsedMilliseconds(SearchStartedAt) >= ReaderSearchTimeoutMs Then
+
+            FinishReaderSearch("Reader search timed out.", False)
             Return
         End If
 
@@ -955,17 +1039,24 @@ Public Class Form1
         Dim cleanValue As String = valorKeyence.Trim()
         If cleanValue.Length < MinimumDtmLength Then Return
 
-        If CheckBox1.Checked AndAlso cleanValue = LastValue Then
-            LogStatus("Duplicate DTM blocked: " + cleanValue)
-            Return
-        End If
-
         ' Validate the entire payload before any destructive keyboard action.
         Dim escapedValue As String = EscapeSendKeysText(cleanValue)
         Dim targetWindow As IntPtr
         Dim targetProcessId As UInteger
         If Not TryGetDtmTarget(targetWindow, targetProcessId) Then
             LogStatus("DTM transfer blocked: configure and focus the exact destination window.")
+            Return
+        End If
+
+        ' Suppress only rapid repeats of the last dispatched DTM to the same window.
+        ' A blocked duplicate does not extend the window.
+        If CheckBox1.Checked AndAlso DtmDuplicateWindowMs > 0 AndAlso
+           LastDtmDispatchAt <> 0 AndAlso cleanValue = LastValue AndAlso
+           targetWindow = LastDtmTargetWindow AndAlso
+           targetProcessId = LastDtmTargetProcessId AndAlso
+           ElapsedMilliseconds(LastDtmDispatchAt) < DtmDuplicateWindowMs Then
+
+            LogStatus("Rapid duplicate DTM blocked: " + cleanValue)
             Return
         End If
 
@@ -987,6 +1078,9 @@ Public Class Form1
             ' No server acknowledgement exists with keyboard emulation.
             If Not ClosingApplication AndAlso transferGeneration = ReaderGeneration Then
                 LastValue = cleanValue
+                LastDtmDispatchAt = Stopwatch.GetTimestamp()
+                LastDtmTargetWindow = targetWindow
+                LastDtmTargetProcessId = targetProcessId
                 LogStatus("DTM keystrokes dispatched; web submission not confirmed: " + cleanValue)
             End If
         Finally
@@ -1034,6 +1128,8 @@ Public Class Form1
             If Not ClosingApplication Then
                 ClosingApplication = True
                 CurrentState = CameraState.Closing
+                SearchActive = False
+                SearchGeneration += 1
                 InvalidateReaderGeneration()
                 ShutdownStartedAt = Stopwatch.GetTimestamp()
 
