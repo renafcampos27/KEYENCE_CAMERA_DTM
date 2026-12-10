@@ -43,3 +43,8 @@ jobs:
           $ps32 = Join-Path $env:WINDIR 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
           & $ps32 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/Test-TriggerResponses.ps1 -AssemblyPath (Join-Path $PWD 'bin\x86\Release\FirstStepApp.exe')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test startup without camera SDK and single instance
+        shell: pwsh
+        run: |
+          & ./tests/Test-Startup.ps1 -AssemblyPath (Join-Path $PWD 'bin\x86\Release\FirstStepApp.exe')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

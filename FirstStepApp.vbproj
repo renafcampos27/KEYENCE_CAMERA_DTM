@@ -11,7 +11,7 @@
     <KeyenceSdkDir Condition="'$(KeyenceSdkDir)' == ''">$(MSBuildProjectDirectory)\bin\x86\AppToControlKeyenceReader</KeyenceSdkDir>
     <ProjectGuid>{CB9185EA-0E16-4744-B517-A9E4055C464D}</ProjectGuid>
     <OutputType>WinExe</OutputType>
-    <StartupObject>FirstStepApp.My.MyApplication</StartupObject>
+    <StartupObject>FirstStepApp.StartupHost</StartupObject>
     <RootNamespace>FirstStepApp</RootNamespace>
     <AssemblyName>FirstStepApp</AssemblyName>
     <FileAlignment>512</FileAlignment>
@@ -98,6 +98,8 @@
     <Import Include="System.Threading.Tasks" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="StartupHost.vb" />
+    <Compile Include="CameraPreviewSession.vb" />
     <Compile Include="KeyenceWorker.vb" />
     <Compile Include="Form1.vb">
       <SubType>Form</SubType>
