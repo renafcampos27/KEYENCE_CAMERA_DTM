@@ -1378,8 +1378,8 @@ Public Class Form1
             e.Cancel = True
 
             If Not ClosingApplication Then
-                StartupDiagnostics.Write("FORM CLOSING requested")
                 StartupHost.ArmShutdownDeadline()
+                StartupDiagnostics.Write("FORM CLOSING requested")
                 ClosingApplication = True
                 CurrentState = CameraState.Closing
                 SearchActive = False
