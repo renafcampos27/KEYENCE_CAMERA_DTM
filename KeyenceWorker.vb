@@ -8,6 +8,7 @@ Imports System.Threading
 Friend NotInheritable Class KeyenceWorker
 
     Friend Enum OperationKind
+        Discover
         Connect
         Disconnect
         Command
@@ -24,6 +25,9 @@ Friend NotInheritable Class KeyenceWorker
         Public Failure As Exception
         Public HadReader As Boolean
         Public CleanupFailure As Exception
+        Public NicAddresses As String()
+        Public ReaderAddresses As String()
+        Public DiscoveryWarnings As String()
     End Class
 
     Private NotInheritable Class WorkItem
@@ -72,6 +76,14 @@ Friend NotInheritable Class KeyenceWorker
     Private Function IsCurrentGeneration(generation As Integer) As Boolean
         Return Interlocked.CompareExchange(_stopping, 0, 0) = 0 AndAlso
                Interlocked.CompareExchange(_requestedGeneration, 0, 0) = generation
+    End Function
+
+    Friend Function TryDiscover(selectedNic As String, generation As Integer) As Boolean
+        Return Enqueue(New WorkItem With {
+            .Kind = OperationKind.Discover,
+            .IpAddress = selectedNic,
+            .Generation = generation
+        })
     End Function
 
     Friend Function TryConnect(ipAddress As String, generation As Integer) As Boolean
@@ -180,6 +192,9 @@ Friend NotInheritable Class KeyenceWorker
 
                 Try
                     Select Case item.Kind
+                        Case OperationKind.Discover
+                            DiscoverReaders(item, result)
+
                         Case OperationKind.Connect
                             If Not IsCurrentGeneration(item.Generation) Then Continue For
                             CloseReader()
@@ -197,7 +212,7 @@ Friend NotInheritable Class KeyenceWorker
                             End If
 
                             Dim connectionGeneration As Integer = item.Generation
-                            reader.Connect(
+                            Dim connected As Boolean = reader.Connect(
                                 Sub(data As Byte())
                                     If data Is Nothing OrElse data.Length = 0 Then Return
 
@@ -209,6 +224,9 @@ Friend NotInheritable Class KeyenceWorker
                                     })
                                 End Sub
                             )
+                            If Not connected Then
+                                Throw New InvalidOperationException("Keyence ReaderAccessor.Connect returned False.")
+                            End If
 
                         Case OperationKind.Disconnect
                             If item.Purpose = "UserDisconnect" Then
@@ -262,6 +280,94 @@ Friend NotInheritable Class KeyenceWorker
             End SyncLock
         End Try
     End Sub
+
+    ' Search only while disconnected, on the serialized worker, not the UI.
+    Private Sub DiscoverReaders(item As WorkItem, result As OperationResult)
+        Dim addresses As New HashSet(Of String)(StringComparer.Ordinal)
+        Dim warnings As New List(Of String)()
+        result.NicAddresses = New String() {}
+        Dim searcher As ReaderSearcher = Nothing
+
+        Try
+            If _reader IsNot Nothing Then
+                Throw New InvalidOperationException("Cannot discover readers while a reader is connected.")
+            End If
+
+            searcher = New ReaderSearcher()
+            Dim nics As List(Of NicSearchResult) = searcher.ListUpNic()
+            If nics Is Nothing Then Return
+            result.NicAddresses = nics.Select(Function(nic) nic.NicIpAddr).ToArray()
+
+            ' Prefer the known production subnet, but do not require .99.
+            Dim ordered = nics.OrderBy(Function(nic) If(nic.NicIpAddr = "192.168.100.99", 0,
+                                    If(nic.NicIpAddr.StartsWith("192.168.100.", StringComparison.Ordinal), 1, 2)))
+
+            For Each nic As NicSearchResult In ordered
+                If Not IsCurrentGeneration(item.Generation) Then Exit For
+                If Not String.IsNullOrEmpty(item.IpAddress) AndAlso
+                   nic.NicIpAddr <> item.IpAddress Then Continue For
+
+                Try
+                    For Each address As String In DiscoverOnNic(searcher, nic, item.Generation)
+                        addresses.Add(address)
+                    Next
+                Catch ex As Exception
+                    warnings.Add(nic.NicIpAddr & ": " & ex.Message)
+                    ' Do not overlap a search that failed to stop.
+                    If searcher.IsSearching Then Throw
+                End Try
+
+                If addresses.Contains("192.168.100.100") Then Exit For
+            Next
+        Finally
+            result.ReaderAddresses = addresses.OrderBy(Function(address) address).ToArray()
+            result.DiscoveryWarnings = warnings.ToArray()
+            If searcher IsNot Nothing Then searcher.Dispose()
+        End Try
+    End Sub
+
+    Private Function DiscoverOnNic(searcher As ReaderSearcher, nic As NicSearchResult,
+                                   generation As Integer) As String()
+        Dim gate As New Object()
+        Dim found As New HashSet(Of String)(StringComparer.Ordinal)
+        Dim accepting As Boolean = True
+        searcher.SelectedNicSearchResult = nic
+
+        Try
+            If Not searcher.Start(
+                Sub(detected As ReaderSearchResult)
+                    If detected Is Nothing Then Return
+                    SyncLock gate
+                        If accepting AndAlso Not String.IsNullOrWhiteSpace(detected.IpAddress) Then
+                            found.Add(detected.IpAddress.Trim())
+                        End If
+                    End SyncLock
+                End Sub) Then
+                Throw New InvalidOperationException("ReaderSearcher.Start returned False.")
+            End If
+
+            Dim started As Long = Stopwatch.GetTimestamp()
+            While IsCurrentGeneration(generation) AndAlso
+                  (Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency < 5000
+                SyncLock gate
+                    If found.Contains("192.168.100.100") Then Exit While
+                End SyncLock
+                Thread.Sleep(50)
+            End While
+        Finally
+            SyncLock gate
+                accepting = False
+            End SyncLock
+            If searcher.IsSearching Then searcher.Stop()
+            If searcher.IsSearching Then
+                Throw New InvalidOperationException("Reader search stop not confirmed.")
+            End If
+        End Try
+
+        SyncLock gate
+            Return found.ToArray()
+        End SyncLock
+    End Function
 
     Private Sub ProcessDiagnostics(item As WorkItem)
         Dim output As New List(Of String)()
