@@ -143,3 +143,13 @@ Friend Module StartupHost
         watchdog.Start()
     End Sub
 End Module
+
+Namespace My
+    Partial Friend Class MyApplication
+        Private Sub LogApplicationException(sender As Object,
+            e As Global.Microsoft.VisualBasic.ApplicationServices.UnhandledExceptionEventArgs) Handles Me.UnhandledException
+            StartupDiagnostics.Write("VB application exception: " & e.Exception.ToString())
+            e.ExitApplication = True
+        End Sub
+    End Class
+End Namespace
