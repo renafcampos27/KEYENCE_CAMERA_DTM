@@ -27,7 +27,9 @@ Partial Class Form1
         Me.comboBox1 = New System.Windows.Forms.ComboBox()
         Me.DataText = New System.Windows.Forms.TextBox()
         Me.TgrBtn = New System.Windows.Forms.Button()
-        Me.liveviewForm1 = New Keyence.AutoID.SDK.LiveviewForm()
+        Me.PreviewPanel = New System.Windows.Forms.Panel()
+        Me.PreviewStatus = New System.Windows.Forms.Label()
+        Me.PreviewButton = New System.Windows.Forms.Button()
         Me.SctBtn = New System.Windows.Forms.CheckBox()
         Me.NICcomboBox = New System.Windows.Forms.ComboBox()
         Me.Timer1 = New System.Windows.Forms.Timer(Me.components)
@@ -73,19 +75,23 @@ Partial Class Form1
         Me.TgrBtn.Text = "Trigger On"
         Me.TgrBtn.UseVisualStyleBackColor = True
         '
-        'liveviewForm1
+        'PreviewPanel
         '
-        Me.liveviewForm1.BackColor = System.Drawing.Color.Black
-        Me.liveviewForm1.BinningType = Keyence.AutoID.SDK.LiveviewForm.ImageBinningType.OneQuarter
-        Me.liveviewForm1.ImageFormat = Keyence.AutoID.SDK.LiveviewForm.ImageFormatType.Jpeg
-        Me.liveviewForm1.ImageQuality = 5
-        Me.liveviewForm1.IpAddress = "192.168.100.100"
-        Me.liveviewForm1.Location = New System.Drawing.Point(10, 113)
-        Me.liveviewForm1.Name = "liveviewForm1"
-        Me.liveviewForm1.PullTimeSpan = 100
-        Me.liveviewForm1.Size = New System.Drawing.Size(686, 517)
-        Me.liveviewForm1.TabIndex = 8
-        Me.liveviewForm1.TimeoutMs = 2000
+        Me.PreviewPanel.BackColor = System.Drawing.Color.Black
+        Me.PreviewPanel.Location = New System.Drawing.Point(10, 113)
+        Me.PreviewPanel.Name = "PreviewPanel"
+        Me.PreviewPanel.Size = New System.Drawing.Size(686, 517)
+        Me.PreviewPanel.TabIndex = 8
+        Me.PreviewStatus.ForeColor = System.Drawing.Color.White
+        Me.PreviewStatus.Location = New System.Drawing.Point(20, 20)
+        Me.PreviewStatus.Size = New System.Drawing.Size(640, 60)
+        Me.PreviewStatus.Text = "Camera preview will open in a separate window after connection."
+        Me.PreviewButton.Location = New System.Drawing.Point(20, 90)
+        Me.PreviewButton.Size = New System.Drawing.Size(150, 30)
+        Me.PreviewButton.Text = "Show camera preview"
+        Me.PreviewButton.Enabled = False
+        Me.PreviewPanel.Controls.Add(Me.PreviewStatus)
+        Me.PreviewPanel.Controls.Add(Me.PreviewButton)
         '
         'SctBtn
         '
@@ -149,7 +155,7 @@ Partial Class Form1
         Me.Controls.Add(Me.comboBox1)
         Me.Controls.Add(Me.DataText)
         Me.Controls.Add(Me.TgrBtn)
-        Me.Controls.Add(Me.liveviewForm1)
+        Me.Controls.Add(Me.PreviewPanel)
         Me.Name = "Form1"
         Me.Text = "FirstStepApp"
         Me.ResumeLayout(False)
@@ -161,7 +167,9 @@ Partial Class Form1
     Private WithEvents comboBox1 As ComboBox
     Private WithEvents DataText As TextBox
     Private WithEvents TgrBtn As Button
-    Private WithEvents liveviewForm1 As Keyence.AutoID.SDK.LiveviewForm
+    Private PreviewPanel As Panel
+    Private PreviewStatus As Label
+    Private WithEvents PreviewButton As Button
     Private WithEvents SctBtn As CheckBox
     Friend WithEvents NICcomboBox As ComboBox
     Friend WithEvents Timer1 As Timer
