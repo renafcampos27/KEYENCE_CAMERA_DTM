@@ -64,7 +64,10 @@ Public Class Form1
     Private DiscoveryRetryAt As Long
     Private Const DiscoveryRetryMs As Integer = 5000
     Private ActiveReaderIp As String = String.Empty
-    Private LiveviewStarted As Boolean = False
+    Private PreviewSession As CameraPreviewSession
+    Private PreviewRestartRequested As Boolean = False
+    Private PreviewStopRequestedAt As Long
+    Private ReaderShutdownCompleted As Boolean = False
     Private TriggerOnAt As Long
     Private TriggerOffAt As Long
     Private TriggerOnMinimumMs As Integer = 1000
@@ -119,6 +122,7 @@ Public Class Form1
         e As EventArgs
     ) Handles MyBase.Load
 
+        StartupDiagnostics.Write("FORM LOAD entered")
         Try
             DataText.MaxLength = 32767
             TriggerOnMinimumMs = ReadIntervalSetting("TriggerOnMinimumMs", 1000, 1000, 10000)
@@ -156,9 +160,11 @@ Public Class Form1
                 System.Configuration.ConfigurationManager.AppSettings("KeyenceHeartbeatRequired")
             If Not String.IsNullOrWhiteSpace(setting) AndAlso
                Not Boolean.TryParse(setting, HeartbeatRequired) Then
-                Throw New InvalidOperationException("Invalid KeyenceHeartbeatRequired setting.")
+                HeartbeatRequired = False
+                LogStatus("Invalid KeyenceHeartbeatRequired setting; supervision disabled.")
             End If
 
+            StartupDiagnostics.Write("Creating reader worker")
             m_worker = New KeyenceWorker(
                 Sub(action As Action)
                     ' Shutdown completion must still reach the UI while closing.
@@ -192,16 +198,22 @@ Public Class Form1
             Timer1.Interval = MainTimerIntervalMs
 
             ' Let the form become visible before any Ethernet discovery.
-            Timer1.Start()
             DiscoveryRetryAt = 0
             LogStatus("Startup ready; automatic discovery scheduled. ON minimum " &
                       TriggerOnMinimumMs.ToString() & " ms, OFF pause " &
                       TriggerOffDelayMs.ToString() & " ms.")
 
         Catch ex As Exception
+            StartupDiagnostics.Write("FORM LOAD failed: " & ex.ToString())
+            AutoDiscoveryEnabled = False
             LogStatus("Application startup error: " + ex.Message)
         End Try
 
+    End Sub
+
+    Private Sub Form1_Shown(sender As Object, e As EventArgs) Handles Me.Shown
+        StartupDiagnostics.Write("FORM SHOWN")
+        Timer1.Start()
     End Sub
 
     Private Function ReadIntervalSetting(key As String, defaultValue As Integer,
@@ -495,14 +507,28 @@ Public Class Form1
     ) Handles Timer1.Tick
 
         If ClosingApplication Then
-            If Not AllowFinalClose AndAlso
-               ElapsedMilliseconds(ShutdownStartedAt) >= ShutdownTimeoutMs Then
-
-                LogStatus("WARNING: shutdown timeout; LOFF/cleanup not confirmed.")
-                FinishClosing()
+            If Not AllowFinalClose Then
+                If ReaderShutdownCompleted AndAlso
+                   (PreviewSession Is Nothing OrElse Not PreviewSession.IsAlive) Then
+                    FinishClosing()
+                ElseIf ElapsedMilliseconds(ShutdownStartedAt) >= ShutdownTimeoutMs Then
+                    StartupDiagnostics.Write("Graceful shutdown deadline; reader completed=" &
+                                             ReaderShutdownCompleted.ToString())
+                    LogStatus("WARNING: shutdown timeout; remaining SDK cleanup not confirmed.")
+                    FinishClosing()
+                End If
             End If
             Return
         End If
+
+        If StartupHost.ConsumeActivationRequest() Then
+            If WindowState = FormWindowState.Minimized Then WindowState = FormWindowState.Normal
+            Show()
+            Activate()
+            StartupHost.AcknowledgeActivation()
+        End If
+
+        PollPreviewSession()
 
         If SearchActive Then Return
         If AutoDiscoveryEnabled AndAlso CurrentState = CameraState.Disconnected AndAlso
@@ -594,7 +620,8 @@ Public Class Form1
         If result.Kind = KeyenceWorker.OperationKind.Shutdown Then
             If ClosingApplication AndAlso Not AllowFinalClose Then
                 ReportStopResult(result, "Shutdown")
-                FinishClosing()
+                ReaderShutdownCompleted = True
+                StartupDiagnostics.Write("Reader shutdown result received")
             End If
             Return
         End If
@@ -1227,36 +1254,69 @@ Public Class Form1
 
     Private Sub StartLiveview(generation As Integer)
         If ClosingApplication OrElse generation <> ReaderGeneration OrElse
-           Not ReaderConnected OrElse LiveviewStarted Then Return
+           Not ReaderConnected Then Return
+
+        PreviewButton.Enabled = True
+        If PreviewSession IsNot Nothing AndAlso PreviewSession.IsAlive Then
+            If PreviewStopRequestedAt <> 0 Then PreviewRestartRequested = True
+            Return
+        End If
+
+        PreviewRestartRequested = False
+        PreviewStopRequestedAt = 0
+        PreviewStatus.Text = "Starting camera preview in separate window..."
         Try
-            liveviewForm1.IpAddress = ActiveReaderIp
-            liveviewForm1.PullTimeSpan = 250
-            LiveviewStarted = liveviewForm1.BeginReceive()
-            LogStatus(If(LiveviewStarted, "Liveview started: ", "Liveview start returned False: ") &
-                      ActiveReaderIp)
-            If Not LiveviewStarted Then
-                Try
-                    liveviewForm1.EndReceive()
-                Catch
-                End Try
-            End If
+            Dim screenArea As Rectangle = Screen.FromControl(Me).WorkingArea
+            Dim left As Integer = Math.Min(Me.Right + 8, screenArea.Right - 700)
+            Dim position As New Point(Math.Max(screenArea.Left, left),
+                                      Math.Max(screenArea.Top, Math.Min(Me.Top, screenArea.Bottom - 540)))
+            PreviewSession = New CameraPreviewSession(ActiveReaderIp, position,
+                Sub(message As String) StartupDiagnostics.Write(message))
+            PreviewSession.Start()
+            LogStatus("Camera preview startup requested: " & ActiveReaderIp)
         Catch ex As Exception
-            LogStatus("Liveview start failed: " & ex.Message)
-            Try
-                liveviewForm1.EndReceive()
-            Catch
-            End Try
+            PreviewStatus.Text = "Preview unavailable; barcode reading remains active."
+            StartupDiagnostics.Write("Preview launch failed: " & ex.ToString())
         End Try
     End Sub
 
     Private Sub StopLiveview()
-        If Not LiveviewStarted Then Return
-        LiveviewStarted = False
-        Try
-            liveviewForm1.EndReceive()
-        Catch ex As Exception
-            SafeWriteLog("Liveview stop failed: " & ex.Message)
-        End Try
+        PreviewRestartRequested = False
+        PreviewButton.Enabled = False
+        If PreviewSession Is Nothing Then Return
+        PreviewStopRequestedAt = Stopwatch.GetTimestamp()
+        PreviewSession.RequestStop()
+        PreviewStatus.Text = "Camera preview stopping."
+    End Sub
+
+    Private Sub PollPreviewSession()
+        If PreviewSession Is Nothing Then Return
+        If Not PreviewSession.IsAlive Then
+            PreviewSession = Nothing
+            PreviewStopRequestedAt = 0
+            PreviewStatus.Text = "Preview closed or unavailable. Reading is independent."
+            If PreviewRestartRequested AndAlso ReaderConnected Then
+                StartLiveview(ReaderGeneration)
+            End If
+        ElseIf PreviewStopRequestedAt <> 0 AndAlso
+               ElapsedMilliseconds(PreviewStopRequestedAt) >= ShutdownTimeoutMs Then
+            PreviewStatus.Text = "Preview SDK has not stopped; reading is independent."
+        ElseIf PreviewSession.IsReceiving Then
+            PreviewStatus.Text = "Camera image is in a separate preview window."
+        End If
+    End Sub
+
+    Private Sub PreviewButton_Click(sender As Object, e As EventArgs) Handles PreviewButton.Click
+        If Not ReaderConnected OrElse ClosingApplication Then Return
+        If PreviewSession IsNot Nothing AndAlso PreviewSession.IsAlive Then
+            If PreviewStopRequestedAt <> 0 Then
+                PreviewRestartRequested = True
+            Else
+                PreviewSession.RequestShow()
+            End If
+        Else
+            StartLiveview(ReaderGeneration)
+        End If
     End Sub
 
     Private Function ElapsedMilliseconds(startedAt As Long) As Double
@@ -1296,6 +1356,8 @@ Public Class Form1
             e.Cancel = True
 
             If Not ClosingApplication Then
+                StartupDiagnostics.Write("FORM CLOSING requested")
+                StartupHost.ArmShutdownDeadline()
                 ClosingApplication = True
                 CurrentState = CameraState.Closing
                 SearchActive = False
@@ -1315,6 +1377,7 @@ Public Class Form1
                 ' Keep the UI pumping messages until completion or deadline.
                 Timer1.Start()
                 m_worker.Shutdown()
+                StopLiveview()
             End If
             Return
         End If
@@ -1323,12 +1386,9 @@ Public Class Form1
         CurrentState = CameraState.Closing
         Timer1.Stop()
 
+        StartupHost.ArmShutdownDeadline()
         StopLiveview()
-
-        Try
-            liveviewForm1.Dispose()
-        Catch
-        End Try
+        StartupDiagnostics.Write("FORM CLOSING allowed; no SDK call on UI thread")
 
     End Sub
 
