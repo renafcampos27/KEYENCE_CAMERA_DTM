@@ -422,6 +422,15 @@ Public Class Form1
             Return
         End If
 
+        ' Prefer a valid label over an early ERROR while the same ON cycle is still pending.
+        If CurrentState = CameraState.ProcessingRead AndAlso
+           Not String.IsNullOrEmpty(PendingReadData) AndAlso
+           Not IsValidDtm(PendingReadData) AndAlso IsValidDtm(cleanData) Then
+            PendingReadData = cleanData
+            LogStatus("Valid DTM replaced an early unsuccessful result in the current cycle.")
+            Return
+        End If
+
         If CurrentState <> CameraState.WaitingForRead Then
             LogStatus("Reader data ignored while state is " +
                       CurrentState.ToString() + ": " + cleanData)
@@ -674,7 +683,12 @@ Public Class Form1
                 If CurrentState <> CameraState.ProcessingRead Then Return
 
                 If outcome = CommandOutcome.ReadResult Then
-                    LogStatus("LOFF returned read data, not a command acknowledgement; original cycle retained.")
+                    If IsValidDtm(response) AndAlso Not IsValidDtm(PendingReadData) Then
+                        PendingReadData = response
+                        LogStatus("LOFF returned the valid DTM for the current cycle.")
+                    Else
+                        LogStatus("LOFF returned read data, not a command acknowledgement; original cycle retained.")
+                    End If
                 End If
                 CompleteReaderCycle(outcome)
 
@@ -1191,6 +1205,9 @@ Public Class Form1
                                    transferGeneration) Then Return WebTransferOutcome.Uncertain
 
             ' No server acknowledgement exists with keyboard emulation.
+            If ClosingApplication OrElse transferGeneration <> ReaderGeneration Then
+                Return WebTransferOutcome.Uncertain
+            End If
             If Not ClosingApplication AndAlso transferGeneration = ReaderGeneration Then
                 LastValue = cleanValue
                 LastDtmDispatchAt = Stopwatch.GetTimestamp()
@@ -1225,6 +1242,10 @@ Public Class Form1
             End If
         Catch ex As Exception
             LogStatus("Liveview start failed: " & ex.Message)
+            Try
+                liveviewForm1.EndReceive()
+            Catch
+            End Try
         End Try
     End Sub
 
