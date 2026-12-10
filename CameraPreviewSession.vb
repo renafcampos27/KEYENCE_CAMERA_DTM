@@ -10,7 +10,6 @@ Friend NotInheritable Class CameraPreviewSession
     Private ReadOnly _position As Point
     Private ReadOnly _log As Action(Of String)
     Private ReadOnly _thread As Thread
-    Private _window As PreviewWindow
     Private _stop As Integer
     Private _show As Integer
     Private _receiving As Integer
@@ -56,13 +55,11 @@ Friend NotInheritable Class CameraPreviewSession
                     Function() Interlocked.CompareExchange(_stop, 0, 0) <> 0,
                     Function() Interlocked.Exchange(_show, 0) <> 0,
                     Sub(value As Boolean) Interlocked.Exchange(_receiving, If(value, 1, 0)))
-                _window = window
                 Application.Run(window)
             End Using
         Catch ex As Exception
             _log("Preview thread failed: " & ex.ToString())
         Finally
-            _window = Nothing
             Interlocked.Exchange(_receiving, 0)
             _log("Preview thread ended")
         End Try
@@ -78,6 +75,8 @@ Friend NotInheritable Class CameraPreviewSession
         Private ReadOnly _timer As New Windows.Forms.Timer()
         Private _view As LiveviewForm
         Private _closing As Boolean
+        Private _initializing As Boolean
+        Private _closeRequested As Boolean
 
         Friend Sub New(ip As String, position As Point, log As Action(Of String),
                        stopRequested As Func(Of Boolean), showRequested As Func(Of Boolean),
@@ -113,11 +112,11 @@ Friend NotInheritable Class CameraPreviewSession
         End Property
 
         Private Sub StartReceive(sender As Object, e As EventArgs)
-            _timer.Start()
             If _stopRequested() Then
                 Close()
                 Return
             End If
+            _initializing = True
             Try
                 _log("Preview constructing SDK LiveviewForm")
                 _view = New LiveviewForm()
@@ -130,18 +129,25 @@ Friend NotInheritable Class CameraPreviewSession
                 _view.TimeoutMs = 2000
                 _view.Dock = DockStyle.Fill
                 Controls.Add(_view)
-                If _stopRequested() Then
-                    Close()
+                If _stopRequested() OrElse _closeRequested Then
+                    _closeRequested = True
                     Return
                 End If
                 _log("Preview BeginReceive entered")
                 Dim started As Boolean = _view.BeginReceive()
                 _setReceiving(started)
                 _log("Preview BeginReceive returned " & started.ToString())
-                If Not started Then Close()
+                If Not started Then _closeRequested = True
             Catch ex As Exception
                 _log("Preview initialization failed: " & ex.ToString())
-                Close()
+                _closeRequested = True
+            Finally
+                _initializing = False
+                If _closeRequested OrElse _stopRequested() Then
+                    Close()
+                Else
+                    _timer.Start()
+                End If
             End Try
         End Sub
 
@@ -156,6 +162,11 @@ Friend NotInheritable Class CameraPreviewSession
         End Sub
 
         Protected Overrides Sub OnFormClosing(e As FormClosingEventArgs)
+            If _initializing Then
+                _closeRequested = True
+                e.Cancel = True
+                Return
+            End If
             If Not _closing Then
                 _closing = True
                 _timer.Stop()
