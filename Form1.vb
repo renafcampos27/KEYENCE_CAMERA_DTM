@@ -70,6 +70,7 @@ Public Class Form1
     Private TriggerOnMinimumMs As Integer = 1000
     Private TriggerOffDelayMs As Integer = 1500
     Private PendingWebDtm As String = String.Empty
+    Private PendingWebUncertain As Boolean = False
     Private WebRetryAt As Long
     Private Const WebRetryMs As Integer = 1000
     Private DtmTargetProcess As String = String.Empty
@@ -331,7 +332,7 @@ Public Class Form1
             ConnectReader(comboBox1.SelectedItem.ToString())
         Else
             AutoDiscoveryEnabled = False
-            StopLiveview()
+            PreserveUnsentRead()
             CurrentState = CameraState.Disconnected
             ReaderConnected = False
             NextActionAt = DateTime.MinValue
@@ -340,6 +341,7 @@ Public Class Form1
             PendingReadData = String.Empty
             HeartbeatSeen = False
             InvalidateReaderGeneration()
+            StopLiveview()
             If m_worker IsNot Nothing Then
                 If Not m_worker.TryDisconnect(ReaderGeneration, True) Then
                     LogStatus("WARNING: reader disconnect/LOFF could not be queued.")
@@ -439,7 +441,24 @@ Public Class Form1
         e As EventArgs
     ) Handles TgrBtn.Click
 
-        If ClosingApplication Then Return
+        If ClosingApplication OrElse SearchActive OrElse TransferInProgress Then Return
+
+        If CurrentState = CameraState.WebTransferUncertain Then
+            Dim answer As DialogResult = MessageBox.Show(
+                "Verify the production web page before proceeding." & Environment.NewLine &
+                "Yes: DTM already registered. No: verified not registered, retry. Cancel: keep pending.",
+                "DTM transfer uncertain", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning)
+            If ClosingApplication OrElse CurrentState <> CameraState.WebTransferUncertain Then Return
+            If answer = DialogResult.Yes Then
+                PendingWebDtm = String.Empty
+                PendingWebUncertain = False
+                ResumeAfterOff()
+            ElseIf answer = DialogResult.No Then
+                PendingWebUncertain = False
+                ResumeAfterOff()
+            End If
+            Return
+        End If
 
         If Not ReaderConnected Then
             StartRecovery("Manual reconnect request")
@@ -523,9 +542,20 @@ Public Class Form1
                     End If
 
                 Case CameraState.WaitingForWebTarget
+                    If HeartbeatRequired AndAlso
+                       ElapsedMilliseconds(LastReaderActivityAt) >= HeartbeatTimeoutMs Then
+                        StartRecovery("No Keyence heartbeat/data while web transfer pending")
+                        Return
+                    End If
                     If ElapsedMilliseconds(WebRetryAt) >= WebRetryMs Then
                         WebRetryAt = Stopwatch.GetTimestamp()
                         RetryPendingWebDtm()
+                    End If
+
+                Case CameraState.WebTransferUncertain
+                    If HeartbeatRequired AndAlso
+                       ElapsedMilliseconds(LastReaderActivityAt) >= HeartbeatTimeoutMs Then
+                        StartRecovery("No Keyence heartbeat/data while transfer uncertain")
                     End If
 
                 Case CameraState.Recovering
@@ -638,7 +668,7 @@ Public Class Form1
                     LogStatus("LOFF OFF state not independently confirmed; read result is not a command failure.")
                 End If
 
-                ScheduleTriggerOnAfterOffDelay()
+                ResumeAfterOff()
 
             Case "AfterRead"
                 If CurrentState <> CameraState.ProcessingRead Then Return
@@ -714,6 +744,7 @@ Public Class Form1
             If IsValidDtm(cleanData) Then
                 LogStatus("Valid DTM received: " + cleanData)
                 PendingWebDtm = cleanData
+                PendingWebUncertain = True
                 transferOutcome = EnviarComoTeclado(cleanData)
             ElseIf upperData = "ERROR" OrElse upperData = "4552524F52" Then
                 LogStatus("Reader returned ERROR.")
@@ -726,7 +757,12 @@ Public Class Form1
         End Try
 
         If transferOutcome = WebTransferOutcome.Dispatched OrElse
-           transferOutcome = WebTransferOutcome.Duplicate Then PendingWebDtm = String.Empty
+           transferOutcome = WebTransferOutcome.Duplicate Then
+            PendingWebDtm = String.Empty
+            PendingWebUncertain = False
+        Else
+            PendingWebUncertain = transferOutcome = WebTransferOutcome.Uncertain
+        End If
 
         ' SendWait can pump UI messages. Never revive a disconnected/closed session.
         If ClosingApplication OrElse cycleGeneration <> ReaderGeneration OrElse
@@ -750,18 +786,33 @@ Public Class Form1
                 LogStatus("Reader recovery verified by completed read cycle; retry counter reset.")
             End If
 
-            If transferOutcome = WebTransferOutcome.TargetUnavailable Then
-                CurrentState = CameraState.WaitingForWebTarget
-                WebRetryAt = Stopwatch.GetTimestamp()
-                LogStatus("DTM retained; waiting automatically for configured foreground web page.")
-            ElseIf transferOutcome = WebTransferOutcome.Uncertain Then
-                CurrentState = CameraState.WebTransferUncertain
-                LogStatus("WARNING: DTM retained; transfer uncertain. No automatic resend.")
-            Else
-                ScheduleTriggerOnAfterOffDelay()
-            End If
+            ResumeAfterOff()
         End If
 
+    End Sub
+
+    Private Sub PreserveUnsentRead()
+        If String.IsNullOrEmpty(PendingWebDtm) AndAlso IsValidDtm(PendingReadData) Then
+            PendingWebDtm = PendingReadData
+            PendingWebUncertain = False
+            LogStatus("DTM retained before reader disconnect/recovery.")
+        End If
+    End Sub
+
+    Private Sub ResumeAfterOff()
+        If ClosingApplication OrElse Not ReaderConnected Then Return
+        TgrBtn.Text = "Trigger On"
+        If String.IsNullOrEmpty(PendingWebDtm) Then
+            ScheduleTriggerOnAfterOffDelay()
+        ElseIf PendingWebUncertain Then
+            CurrentState = CameraState.WebTransferUncertain
+            TgrBtn.Text = "Resolve DTM"
+            LogStatus("WARNING: DTM retained; transfer uncertain. Verify web registration before resolving.")
+        Else
+            CurrentState = CameraState.WaitingForWebTarget
+            WebRetryAt = Stopwatch.GetTimestamp()
+            LogStatus("DTM retained; waiting automatically for configured foreground web page.")
+        End If
     End Sub
 
     Private Sub RetryPendingWebDtm()
@@ -771,30 +822,36 @@ Public Class Form1
 
         Dim generation As Integer = ReaderGeneration
         Dim outcome As WebTransferOutcome
+        PendingWebUncertain = True
         Try
             outcome = EnviarComoTeclado(PendingWebDtm)
         Catch ex As Exception
             LogStatus("Pending DTM transfer error: " & ex.Message)
             outcome = WebTransferOutcome.Uncertain
         End Try
-        If ClosingApplication OrElse generation <> ReaderGeneration Then Return
         Select Case outcome
             Case WebTransferOutcome.Dispatched, WebTransferOutcome.Duplicate
                 PendingWebDtm = String.Empty
-                ScheduleTriggerOnAfterOffDelay()
-            Case WebTransferOutcome.Uncertain
-                CurrentState = CameraState.WebTransferUncertain
-                LogStatus("WARNING: pending DTM transfer uncertain; no automatic resend.")
+                PendingWebUncertain = False
+            Case WebTransferOutcome.TargetUnavailable
+                PendingWebUncertain = False
         End Select
+
+        If ClosingApplication OrElse generation <> ReaderGeneration Then Return
+        If outcome <> WebTransferOutcome.TargetUnavailable Then ResumeAfterOff()
     End Sub
 
     Private Sub WorkerFaultReported(message As String)
 
         If ClosingApplication Then Return
 
+        PreserveUnsentRead()
         ReaderConnected = False
         CommandInProgress = False
+        SearchActive = False
+        AutoDiscoveryEnabled = False
         CurrentState = CameraState.Disconnected
+        StopLiveview()
         TgrBtn.Enabled = False
         LogStatus("FATAL: Keyence SDK worker stopped. Restart application. " + message)
 
@@ -883,7 +940,9 @@ Public Class Form1
                normalized = "4552" OrElse
                normalized = "NG" OrElse
                normalized = "OK" OrElse
-               normalized = "ER"
+               normalized = "ER" OrElse
+               normalized.StartsWith("ER,LON,", StringComparison.Ordinal) OrElse
+               normalized.StartsWith("ER,LOFF,", StringComparison.Ordinal)
 
     End Function
 
@@ -929,7 +988,7 @@ Public Class Form1
 
         If ClosingApplication Then Return
 
-        StopLiveview()
+        PreserveUnsentRead()
         RecoveryAttempt += 1
         CurrentState = CameraState.Recovering
         ReaderConnected = False
@@ -943,6 +1002,7 @@ Public Class Form1
 
         ' Queue disconnect behind any in-flight command, without blocking UI.
         If m_worker IsNot Nothing Then m_worker.TryDisconnect(ReaderGeneration)
+        StopLiveview()
 
         Dim delayMs As Integer = ReconnectDelayMs
         If RecoveryAttempt > 5 Then delayMs = LongReconnectDelayMs
@@ -997,16 +1057,16 @@ Public Class Form1
 
         If value Is Nothing Then Return String.Empty
 
-        Dim normalized As String = value.Replace(vbCr, String.Empty)
-        normalized = normalized.Replace(vbLf, String.Empty)
-        normalized = normalized.Replace(ChrW(0), String.Empty)
-
-        Return normalized.Trim()
+        ' Remove only envelope characters; never join two frames by deleting internal delimiters.
+        Return value.Trim(ChrW(13), ChrW(10), ChrW(0), " "c, ChrW(9))
 
     End Function
 
     Private Function IsValidDtm(value As String) As Boolean
-        Return Not String.IsNullOrWhiteSpace(value) AndAlso value.Length >= MinimumDtmLength
+        Return Not String.IsNullOrWhiteSpace(value) AndAlso value.Length >= MinimumDtmLength AndAlso
+               Not value.Any(Function(ch As Char) Char.IsControl(ch)) AndAlso
+               Not value.StartsWith("OK,", StringComparison.OrdinalIgnoreCase) AndAlso
+               Not value.StartsWith("ER,", StringComparison.OrdinalIgnoreCase)
     End Function
 
     ' Escape the SendKeys grammar in one pass; reject embedded control characters.
@@ -1157,6 +1217,12 @@ Public Class Form1
             LiveviewStarted = liveviewForm1.BeginReceive()
             LogStatus(If(LiveviewStarted, "Liveview started: ", "Liveview start returned False: ") &
                       ActiveReaderIp)
+            If Not LiveviewStarted Then
+                Try
+                    liveviewForm1.EndReceive()
+                Catch
+                End Try
+            End If
         Catch ex As Exception
             LogStatus("Liveview start failed: " & ex.Message)
         End Try
@@ -1213,6 +1279,10 @@ Public Class Form1
                 CurrentState = CameraState.Closing
                 SearchActive = False
                 AutoDiscoveryEnabled = False
+                PreserveUnsentRead()
+                If Not String.IsNullOrEmpty(PendingWebDtm) Then
+                    LogStatus("WARNING: closing with unconfirmed DTM in memory: " & PendingWebDtm)
+                End If
                 InvalidateReaderGeneration()
                 ShutdownStartedAt = Stopwatch.GetTimestamp()
 
