@@ -34,7 +34,7 @@ Friend Module StartupDiagnostics
 End Module
 
 Friend Module StartupHost
-    Private Const InstanceName As String = "Local\FirstStepApp.KeyenceDtm.2026"
+    Private Const InstanceName As String = "Global\FirstStepApp.KeyenceDtm.2026"
     Private ActivationRequest As EventWaitHandle
     Private ActivationAck As EventWaitHandle
     Private ShutdownArmed As Integer
@@ -67,9 +67,14 @@ Friend Module StartupHost
                           ack As New EventWaitHandle(False, EventResetMode.AutoReset, InstanceName & ".Ack")
                         ActivationRequest = request
                         ActivationAck = ack
+                        ' The legacy VB guard is retained; the named mutex additionally
+                        ' prevents new builds from overlapping across Windows sessions.
                         StartupDiagnostics.Write("Starting VB application framework")
+                        Application.SetCompatibleTextRenderingDefault(False)
                         My.Application.Run(args)
                         StartupDiagnostics.Write("VB application framework returned")
+                        ' End any remaining SDK foreground threads while still owning the mutex.
+                        Environment.Exit(0)
                     End Using
                 Finally
                     ActivationRequest = Nothing
