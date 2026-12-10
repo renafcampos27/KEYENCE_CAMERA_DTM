@@ -52,6 +52,8 @@ Public Class Form1
     End Enum
 
     Private m_worker As KeyenceWorker
+    Private WorkerInitializationAttempted As Boolean = False
+    Private StartupConfigurationValid As Boolean = False
 
     Private LastValue As String = String.Empty
     Private LastDtmDispatchAt As Long
@@ -67,6 +69,7 @@ Public Class Form1
     Private PreviewSession As CameraPreviewSession
     Private PreviewRestartRequested As Boolean = False
     Private PreviewStopRequestedAt As Long
+    Private PreviewStartRequestedAt As Long
     Private ReaderShutdownCompleted As Boolean = False
     Private TriggerOnAt As Long
     Private TriggerOffAt As Long
@@ -124,6 +127,9 @@ Public Class Form1
 
         StartupDiagnostics.Write("FORM LOAD entered")
         Try
+            Dim appVersion As String = Me.GetType().Assembly.GetName().Version.ToString()
+            Dim buildId As String = Me.GetType().Assembly.ManifestModule.ModuleVersionId.ToString("N")
+            Me.Text = "FirstStepApp v" & appVersion & " | build " & buildId.Substring(0, 8).ToUpperInvariant()
             DataText.MaxLength = 32767
             TriggerOnMinimumMs = ReadIntervalSetting("TriggerOnMinimumMs", 1000, 1000, 10000)
             TriggerOffDelayMs = ReadIntervalSetting("TriggerOffDelayMs", 1500, 1000, 30000)
@@ -164,6 +170,37 @@ Public Class Form1
                 LogStatus("Invalid KeyenceHeartbeatRequired setting; supervision disabled.")
             End If
 
+            ' Identify the exact executable instance, including older builds.
+            LogStatus("APP START | version=" + appVersion +
+                      " | buildId=" + buildId +
+                      " | exe=" + Application.ExecutablePath)
+
+            Timer1.Stop()
+            Timer1.Interval = MainTimerIntervalMs
+
+            ' Let the form become visible before any Ethernet discovery.
+            DiscoveryRetryAt = 0
+            StartupConfigurationValid = True
+            LogStatus("Startup ready; automatic discovery scheduled. ON minimum " &
+                      TriggerOnMinimumMs.ToString() & " ms, OFF pause " &
+                      TriggerOffDelayMs.ToString() & " ms.")
+
+        Catch ex As Exception
+            StartupDiagnostics.Write("FORM LOAD failed: " & ex.ToString())
+            AutoDiscoveryEnabled = False
+            LogStatus("Application startup error: " + ex.Message)
+        End Try
+
+    End Sub
+
+    Private Sub Form1_Shown(sender As Object, e As EventArgs) Handles Me.Shown
+        StartupDiagnostics.Write("FORM SHOWN")
+        Timer1.Start()
+    End Sub
+
+    ' Keep SDK loading outside Form.Load and the initial window creation.
+    <System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>
+    Private Sub InitializeReaderWorker()
             StartupDiagnostics.Write("Creating reader worker")
             m_worker = New KeyenceWorker(
                 Sub(action As Action)
@@ -181,39 +218,6 @@ Public Class Form1
             AddHandler m_worker.TextReceived, AddressOf ReceivedDataWrite
             AddHandler m_worker.DiagnosticCompleted, AddressOf WorkerDiagnosticCompleted
             AddHandler m_worker.WorkerFault, AddressOf WorkerFaultReported
-
-            ' Identify the exact executable instance, including older builds.
-            Dim appVersion As String = Me.GetType().Assembly.GetName().Version.ToString()
-            Dim buildId As String =
-                Me.GetType().Assembly.ManifestModule.ModuleVersionId.ToString("N")
-
-            Me.Text = "FirstStepApp v" + appVersion +
-                      " | build " + buildId.Substring(0, 8).ToUpperInvariant()
-
-            LogStatus("APP START | version=" + appVersion +
-                      " | buildId=" + buildId +
-                      " | exe=" + Application.ExecutablePath)
-
-            Timer1.Stop()
-            Timer1.Interval = MainTimerIntervalMs
-
-            ' Let the form become visible before any Ethernet discovery.
-            DiscoveryRetryAt = 0
-            LogStatus("Startup ready; automatic discovery scheduled. ON minimum " &
-                      TriggerOnMinimumMs.ToString() & " ms, OFF pause " &
-                      TriggerOffDelayMs.ToString() & " ms.")
-
-        Catch ex As Exception
-            StartupDiagnostics.Write("FORM LOAD failed: " & ex.ToString())
-            AutoDiscoveryEnabled = False
-            LogStatus("Application startup error: " + ex.Message)
-        End Try
-
-    End Sub
-
-    Private Sub Form1_Shown(sender As Object, e As EventArgs) Handles Me.Shown
-        StartupDiagnostics.Write("FORM SHOWN")
-        Timer1.Start()
     End Sub
 
     Private Function ReadIntervalSetting(key As String, defaultValue As Integer,
@@ -529,6 +533,21 @@ Public Class Form1
         End If
 
         PollPreviewSession()
+
+        If Not WorkerInitializationAttempted Then
+            WorkerInitializationAttempted = True
+            If StartupConfigurationValid Then
+                Try
+                    InitializeReaderWorker()
+                    StartupDiagnostics.Write("Reader worker initialized")
+                Catch ex As Exception
+                    AutoDiscoveryEnabled = False
+                    SchBtn.Enabled = False
+                    StartupDiagnostics.Write("Reader SDK initialization failed: " & ex.ToString())
+                    LogStatus("Reader SDK unavailable; check dependencies and Startup.log.")
+                End Try
+            End If
+        End If
 
         If SearchActive Then Return
         If AutoDiscoveryEnabled AndAlso CurrentState = CameraState.Disconnected AndAlso
@@ -1264,6 +1283,7 @@ Public Class Form1
 
         PreviewRestartRequested = False
         PreviewStopRequestedAt = 0
+        PreviewStartRequestedAt = Stopwatch.GetTimestamp()
         PreviewStatus.Text = "Starting camera preview in separate window..."
         Try
             Dim screenArea As Rectangle = Screen.FromControl(Me).WorkingArea
@@ -1303,6 +1323,8 @@ Public Class Form1
             PreviewStatus.Text = "Preview SDK has not stopped; reading is independent."
         ElseIf PreviewSession.IsReceiving Then
             PreviewStatus.Text = "Camera image is in a separate preview window."
+        ElseIf ElapsedMilliseconds(PreviewStartRequestedAt) >= ShutdownTimeoutMs Then
+            PreviewStatus.Text = "Preview SDK has not responded; reading is independent."
         End If
     End Sub
 
