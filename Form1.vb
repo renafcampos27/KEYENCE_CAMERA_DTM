@@ -29,6 +29,8 @@ Public Class Form1
         TurningOn
         WaitingForRead
         ProcessingRead
+        WaitingForWebTarget
+        WebTransferUncertain
         Recovering
         Closing
     End Enum
@@ -38,12 +40,18 @@ Public Class Form1
         ExplicitFailure
         NoResponse
         UnexpectedResponse
+        ReadResult
         ExceptionThrown
     End Enum
 
+    Private Enum WebTransferOutcome
+        Dispatched
+        Duplicate
+        TargetUnavailable
+        Uncertain
+    End Enum
+
     Private m_worker As KeyenceWorker
-    Private m_searcher As ReaderSearcher = New ReaderSearcher()
-    Private m_nicList As List(Of NicSearchResult) = New List(Of NicSearchResult)()
 
     Private LastValue As String = String.Empty
     Private LastDtmDispatchAt As Long
@@ -52,9 +60,18 @@ Public Class Form1
     Private DtmDuplicateWindowMs As Integer = 2000
 
     Private SearchActive As Boolean = False
-    Private SearchGeneration As Integer = 0
-    Private SearchStartedAt As Long
-    Private Const ReaderSearchTimeoutMs As Integer = 5000
+    Private AutoDiscoveryEnabled As Boolean = True
+    Private DiscoveryRetryAt As Long
+    Private Const DiscoveryRetryMs As Integer = 5000
+    Private ActiveReaderIp As String = String.Empty
+    Private LiveviewStarted As Boolean = False
+    Private TriggerOnAt As Long
+    Private TriggerOffAt As Long
+    Private TriggerOnMinimumMs As Integer = 1000
+    Private TriggerOffDelayMs As Integer = 1500
+    Private PendingWebDtm As String = String.Empty
+    Private WebRetryAt As Long
+    Private Const WebRetryMs As Integer = 1000
     Private DtmTargetProcess As String = String.Empty
     Private DtmTargetWindowTitle As String = String.Empty
     Private TransferInProgress As Boolean = False
@@ -65,7 +82,6 @@ Public Class Form1
     Private Const MinimumDtmLength As Integer = 27
     Private Const MainTimerIntervalMs As Integer = 50
     Private Const InitialCommandDelayMs As Integer = 250
-    Private Const TriggerOffDelayMs As Integer = 500
     Private Const ReconnectDelayMs As Integer = 1000
     Private Const LongReconnectDelayMs As Integer = 5000
     Private Const MaxLonResyncAttempts As Integer = 2
@@ -104,6 +120,8 @@ Public Class Form1
 
         Try
             DataText.MaxLength = 32767
+            TriggerOnMinimumMs = ReadIntervalSetting("TriggerOnMinimumMs", 1000, 1000, 10000)
+            TriggerOffDelayMs = ReadIntervalSetting("TriggerOffDelayMs", 1500, 1000, 30000)
 
             Dim duplicateSetting As String =
                 System.Configuration.ConfigurationManager.AppSettings("DtmDuplicateWindowMs")
@@ -172,17 +190,12 @@ Public Class Form1
             Timer1.Stop()
             Timer1.Interval = MainTimerIntervalMs
 
+            ' Let the form become visible before any Ethernet discovery.
             Timer1.Start()
-            LoadNetworkCards()
-
-            If NICcomboBox.SelectedItem IsNot Nothing AndAlso
-               NICcomboBox.SelectedItem.ToString() = DefaultNetworkCardIP Then
-
-                SchBtn.PerformClick()
-            Else
-                LogStatus("Default network card not found: " + DefaultNetworkCardIP +
-                          ". Select a network card or press Search to refresh.")
-            End If
+            DiscoveryRetryAt = 0
+            LogStatus("Startup ready; automatic discovery scheduled. ON minimum " &
+                      TriggerOnMinimumMs.ToString() & " ms, OFF pause " &
+                      TriggerOffDelayMs.ToString() & " ms.")
 
         Catch ex As Exception
             LogStatus("Application startup error: " + ex.Message)
@@ -190,166 +203,115 @@ Public Class Form1
 
     End Sub
 
-    Private Sub LoadNetworkCards()
-
-        Dim previousIp As String = If(NICcomboBox.SelectedItem Is Nothing,
-                                      String.Empty, NICcomboBox.SelectedItem.ToString())
-
-        NICcomboBox.Items.Clear()
-        m_nicList = New List(Of NicSearchResult)()
-        m_nicList = m_searcher.ListUpNic()
-
-        If m_nicList Is Nothing OrElse m_nicList.Count = 0 Then
-            LogStatus("No network cards found. Press Search to refresh.")
-            Return
+    Private Function ReadIntervalSetting(key As String, defaultValue As Integer,
+                                         minimum As Integer, maximum As Integer) As Integer
+        Dim value As Integer
+        Dim setting As String = System.Configuration.ConfigurationManager.AppSettings(key)
+        If String.IsNullOrWhiteSpace(setting) Then Return defaultValue
+        If Integer.TryParse(setting, value) AndAlso value >= minimum AndAlso value <= maximum Then
+            Return value
         End If
+        LogStatus("Invalid " & key & "; using " & defaultValue.ToString() & " ms.")
+        Return defaultValue
+    End Function
 
-        Dim defaultIndex As Integer = -1
-        Dim previousIndex As Integer = -1
-
-        For i As Integer = 0 To m_nicList.Count - 1
-            NICcomboBox.Items.Add(m_nicList(i).NicIpAddr)
-
-            If m_nicList(i).NicIpAddr = DefaultNetworkCardIP Then defaultIndex = i
-            If m_nicList(i).NicIpAddr = previousIp Then previousIndex = i
-        Next
-
-        If previousIndex >= 0 Then
-            NICcomboBox.SelectedIndex = previousIndex
-        ElseIf defaultIndex >= 0 Then
-            NICcomboBox.SelectedIndex = defaultIndex
-        Else
-            NICcomboBox.SelectedIndex = 0
-        End If
-
+    Private Sub SchBtn_Click(sender As Object, e As EventArgs) Handles SchBtn.Click
+        AutoDiscoveryEnabled = False
+        BeginReaderDiscovery(False)
     End Sub
 
-    Private Sub SchBtn_Click(
-        sender As Object,
-        e As EventArgs
-    ) Handles SchBtn.Click
-
+    Private Sub BeginReaderDiscovery(automatic As Boolean)
         If ClosingApplication OrElse SearchActive OrElse SctBtn.Checked OrElse
            CurrentState <> CameraState.Disconnected Then Return
+        If m_worker Is Nothing Then Return
 
+        Dim selectedNic As String = String.Empty
+        If Not automatic AndAlso NICcomboBox.SelectedItem IsNot Nothing Then
+            selectedNic = NICcomboBox.SelectedItem.ToString()
+        End If
+
+        SearchActive = True
         NICcomboBox.Enabled = False
         SchBtn.Enabled = False
         SctBtn.Enabled = False
         comboBox1.Enabled = False
         comboBox1.Items.Clear()
 
-        Try
-            ' Never overlap searches, including a previous SDK Stop failure.
-            If m_searcher.IsSearching Then m_searcher.Stop()
-            If m_searcher.IsSearching Then
-                Throw New InvalidOperationException("Previous reader search is still running.")
-            End If
-
-            ' Refresh NICs so a cable/adapter added after startup can be found.
-            LoadNetworkCards()
-            If m_nicList Is Nothing OrElse
-               NICcomboBox.SelectedIndex < 0 OrElse
-               NICcomboBox.SelectedIndex >= m_nicList.Count Then
-
-                FinishReaderSearch("No valid network card selected.", False)
-                Return
-            End If
-
-            m_searcher.SelectedNicSearchResult =
-                m_nicList(NICcomboBox.SelectedIndex)
-
-            SearchGeneration += 1
-            Dim thisSearch As Integer = SearchGeneration
-            SearchStartedAt = Stopwatch.GetTimestamp()
-            SearchActive = True
-
-            LogStatus("Searching for Keyence reader (5 s timeout)...")
-            m_searcher.Start(
-                Sub(result As ReaderSearchResult) ReaderDetectedAction(result, thisSearch)
-            )
-
-        Catch ex As Exception
-            FinishReaderSearch("Reader search error: " + ex.Message, False)
-        End Try
-
-    End Sub
-
-    Private Sub ReaderDetectedAction(result As ReaderSearchResult, generation As Integer)
-
-        If result Is Nothing OrElse Not IsHandleCreated OrElse IsDisposed Then Return
-
-        Try
-            BeginInvoke(
-                New Action(Of String, Integer)(AddressOf SearchListUp),
-                result.IpAddress, generation
-            )
-        Catch ex As InvalidOperationException
-            ' Form is closing.
-        End Try
-
-    End Sub
-
-    Private Sub SearchListUp(ipAddress As String, generation As Integer)
-
-        If ClosingApplication OrElse Not SearchActive OrElse
-           generation <> SearchGeneration OrElse
-           CurrentState <> CameraState.Disconnected Then Return
-
-        If ElapsedMilliseconds(SearchStartedAt) >= ReaderSearchTimeoutMs Then
-            FinishReaderSearch("Reader search timed out.", False)
+        InvalidateReaderGeneration()
+        If Not m_worker.TryDiscover(selectedNic, ReaderGeneration) Then
+            SearchActive = False
+            NICcomboBox.Enabled = True
+            SchBtn.Enabled = True
+            comboBox1.Enabled = True
+            AutoDiscoveryEnabled = False
+            LogStatus("Reader discovery could not be queued.")
             Return
         End If
 
-        If String.IsNullOrWhiteSpace(ipAddress) Then Return
-
-        Dim cleanIp As String = ipAddress.Trim()
-
-        If Not comboBox1.Items.Contains(cleanIp) Then
-            comboBox1.Items.Add(cleanIp)
-        End If
-
-        If cleanIp = DefaultKeyenceReaderIP Then
-            comboBox1.SelectedItem = cleanIp
-            FinishReaderSearch("Default Keyence reader found: " + cleanIp, True)
-        End If
-
+        LogStatus("Searching for Keyence reader on worker (5 s per network adapter).")
     End Sub
 
-    Private Sub FinishReaderSearch(message As String, autoConnect As Boolean)
-
-        ' Invalidate pending callbacks BEFORE calling SDK Stop.
+    Private Sub CompleteDiscovery(result As KeyenceWorker.OperationResult)
+        If Not SearchActive Then Return
         SearchActive = False
-        SearchGeneration += 1
-        Dim stopped As Boolean = False
 
-        Try
-            If m_searcher.IsSearching Then m_searcher.Stop()
-            stopped = Not m_searcher.IsSearching
-        Catch ex As Exception
-            LogStatus("Reader search stop failed: " + ex.Message)
-        End Try
+        Dim selectedNic As String = If(NICcomboBox.SelectedItem Is Nothing,
+                                      String.Empty, NICcomboBox.SelectedItem.ToString())
+        NICcomboBox.Items.Clear()
+        If result.NicAddresses IsNot Nothing Then
+            For Each address As String In result.NicAddresses
+                NICcomboBox.Items.Add(address)
+            Next
+        End If
+        If NICcomboBox.Items.Contains(selectedNic) Then
+            NICcomboBox.SelectedItem = selectedNic
+        ElseIf NICcomboBox.Items.Contains(DefaultNetworkCardIP) Then
+            NICcomboBox.SelectedItem = DefaultNetworkCardIP
+        ElseIf NICcomboBox.Items.Count > 0 Then
+            NICcomboBox.SelectedIndex = 0
+        End If
 
-        If ClosingApplication OrElse CurrentState <> CameraState.Disconnected Then Return
+        comboBox1.Items.Clear()
+        If result.ReaderAddresses IsNot Nothing Then
+            For Each address As String In result.ReaderAddresses
+                comboBox1.Items.Add(address)
+            Next
+        End If
 
         NICcomboBox.Enabled = True
         SchBtn.Enabled = True
         comboBox1.Enabled = True
-        SctBtn.Enabled = stopped AndAlso comboBox1.Items.Count > 0
-
-        If comboBox1.SelectedIndex < 0 AndAlso comboBox1.Items.Count > 0 Then
-            comboBox1.SelectedIndex = 0
+        SctBtn.Enabled = result.Failure Is Nothing AndAlso comboBox1.Items.Count > 0
+        If result.DiscoveryWarnings IsNot Nothing Then
+            For Each warning As String In result.DiscoveryWarnings
+                SafeWriteLog("Discovery warning: " & warning)
+            Next
         End If
 
-        LogStatus(message + " Readers found: " + comboBox1.Items.Count.ToString() +
-                  If(stopped, ".", ". Search stop not confirmed; press Search to retry."))
+        If result.Failure IsNot Nothing Then
+            AutoDiscoveryEnabled = False
+            LogStatus("Reader discovery failed: " & result.Failure.Message)
+            Return
+        End If
 
-        ' Preserve automatic connection ONLY for the known production IP.
-        ' Other detected readers require an explicit ReaderSelect click.
-        If stopped AndAlso autoConnect AndAlso
-           comboBox1.SelectedItem IsNot Nothing AndAlso
-           comboBox1.SelectedItem.ToString() = DefaultKeyenceReaderIP AndAlso
-           Not SctBtn.Checked Then SctBtn.Checked = True
+        If comboBox1.Items.Contains(DefaultKeyenceReaderIP) Then
+            comboBox1.SelectedItem = DefaultKeyenceReaderIP
+        ElseIf comboBox1.Items.Count = 1 Then
+            comboBox1.SelectedIndex = 0
+        ElseIf comboBox1.Items.Count > 1 Then
+            AutoDiscoveryEnabled = False
+            LogStatus("Multiple readers found; select the intended reader.")
+            Return
+        Else
+            DiscoveryRetryAt = Stopwatch.GetTimestamp()
+            LogStatus("No readers found; " &
+                      If(AutoDiscoveryEnabled, "automatic retry in 5 s.", "press Search to retry."))
+            Return
+        End If
 
+        AutoDiscoveryEnabled = False
+        LogStatus("Keyence reader selected automatically: " & comboBox1.SelectedItem.ToString())
+        SctBtn.Checked = True
     End Sub
 
     Private Sub SctBtn_CheckedChanged(
@@ -368,6 +330,8 @@ Public Class Form1
 
             ConnectReader(comboBox1.SelectedItem.ToString())
         Else
+            AutoDiscoveryEnabled = False
+            StopLiveview()
             CurrentState = CameraState.Disconnected
             ReaderConnected = False
             NextActionAt = DateTime.MinValue
@@ -396,6 +360,8 @@ Public Class Form1
 
         If ClosingApplication Then Return
 
+        AutoDiscoveryEnabled = False
+        ActiveReaderIp = ipAddress.Trim()
         CurrentState = CameraState.Connecting
         NICcomboBox.Enabled = False
         SchBtn.Enabled = False
@@ -463,11 +429,8 @@ Public Class Form1
         CurrentState = CameraState.ProcessingRead
         NextActionAt = DateTime.MinValue
         PendingReadData = cleanData
-
-        ' LOFF is completed on the worker BEFORE any browser SendKeys.
-        If Not QueueTriggerCommand("LOFF", "AfterRead") Then
-            StartRecovery("Unable to queue LOFF after reader response")
-        End If
+        ' Timer1 enforces the minimum ON interval before sending one LOFF.
+        LogStatus("Reader result accepted; waiting for minimum ON interval.")
 
     End Sub
 
@@ -483,8 +446,9 @@ Public Class Form1
             Return
         End If
 
-        If CommandInProgress OrElse CurrentState = CameraState.ProcessingRead Then
-            LogStatus("Manual trigger request ignored: read cycle or command already pending.")
+        If CommandInProgress OrElse CurrentState <> CameraState.WaitingForRead OrElse
+           ElapsedMilliseconds(TriggerOnAt) < TriggerOnMinimumMs Then
+            LogStatus("Manual trigger request ignored: current cycle or minimum ON interval pending.")
             Return
         End If
 
@@ -512,10 +476,10 @@ Public Class Form1
             Return
         End If
 
-        If SearchActive AndAlso
-           ElapsedMilliseconds(SearchStartedAt) >= ReaderSearchTimeoutMs Then
-
-            FinishReaderSearch("Reader search timed out.", False)
+        If SearchActive Then Return
+        If AutoDiscoveryEnabled AndAlso CurrentState = CameraState.Disconnected AndAlso
+           ElapsedMilliseconds(DiscoveryRetryAt) >= If(DiscoveryRetryAt = 0, 0, DiscoveryRetryMs) Then
+            BeginReaderDiscovery(True)
             Return
         End If
 
@@ -543,12 +507,25 @@ Public Class Form1
                     End If
 
                 Case CameraState.WaitingOffDelay
-                    If Not IsActionDue() Then Return
+                    If ElapsedMilliseconds(TriggerOffAt) < TriggerOffDelayMs Then Return
 
                     If QueueTriggerCommand("LON", "StartRead") Then
                         CurrentState = CameraState.TurningOn
                     Else
                         StartRecovery("Unable to queue LON")
+                    End If
+
+                Case CameraState.ProcessingRead
+                    If TransferInProgress OrElse String.IsNullOrEmpty(PendingReadData) Then Return
+                    If ElapsedMilliseconds(TriggerOnAt) < TriggerOnMinimumMs Then Return
+                    If Not QueueTriggerCommand("LOFF", "AfterRead") Then
+                        StartRecovery("Unable to queue LOFF after reader result")
+                    End If
+
+                Case CameraState.WaitingForWebTarget
+                    If ElapsedMilliseconds(WebRetryAt) >= WebRetryMs Then
+                        WebRetryAt = Stopwatch.GetTimestamp()
+                        RetryPendingWebDtm()
                     End If
 
                 Case CameraState.Recovering
@@ -585,6 +562,11 @@ Public Class Form1
 
         If ClosingApplication OrElse result.Generation <> ReaderGeneration Then Return
 
+        If result.Kind = KeyenceWorker.OperationKind.Discover Then
+            CompleteDiscovery(result)
+            Return
+        End If
+
         If result.Kind = KeyenceWorker.OperationKind.Disconnect Then
             If result.Purpose = "UserDisconnect" Then ReportStopResult(result, "Disconnect")
             Return
@@ -616,6 +598,8 @@ Public Class Form1
             CurrentState = CameraState.SynchronizingOff
             NextActionAt = DateTime.Now.AddMilliseconds(InitialCommandDelayMs)
             LogStatus("Reader connected on worker. Trigger synchronization scheduled.")
+            Dim liveviewGeneration As Integer = ReaderGeneration
+            BeginInvoke(New Action(Sub() StartLiveview(liveviewGeneration)))
             Return
         End If
 
@@ -626,9 +610,10 @@ Public Class Form1
         WorkerStallReported = False
 
         Dim outcome As CommandOutcome = CommandOutcome.ExceptionThrown
+        Dim response As String = NormalizeReaderData(result.Response)
 
         If result.Failure Is Nothing Then
-            outcome = ClassifyCommandResponse(NormalizeReaderData(result.Response))
+            outcome = ClassifyCommandResponse(response)
             LogStatus(result.Purpose + " " +
                       If(result.Purpose = "StartRead", "LON", "LOFF") +
                       " -> " + outcome.ToString() +
@@ -648,8 +633,9 @@ Public Class Form1
                 End If
 
                 If outcome = CommandOutcome.NoResponse OrElse
-                   outcome = CommandOutcome.ExplicitFailure Then
-                    LogStatus("LOFF OFF state not independently confirmed.")
+                   outcome = CommandOutcome.ExplicitFailure OrElse
+                   outcome = CommandOutcome.ReadResult Then
+                    LogStatus("LOFF OFF state not independently confirmed; read result is not a command failure.")
                 End If
 
                 ScheduleTriggerOnAfterOffDelay()
@@ -657,19 +643,31 @@ Public Class Form1
             Case "AfterRead"
                 If CurrentState <> CameraState.ProcessingRead Then Return
 
+                If outcome = CommandOutcome.ReadResult Then
+                    LogStatus("LOFF returned read data, not a command acknowledgement; original cycle retained.")
+                End If
                 CompleteReaderCycle(outcome)
 
             Case "StartRead"
                 If CurrentState <> CameraState.TurningOn Then Return
 
                 Select Case outcome
+                    Case CommandOutcome.ReadResult
+                        ' The real SDK can return the label/ERROR from ExecCommand itself.
+                        TriggerOnAt = Stopwatch.GetTimestamp()
+                        CurrentState = CameraState.WaitingForRead
+                        LonResyncAttempt = 0
+                        ReceivedDataWrite(result.Generation, response)
+
                     Case CommandOutcome.Success
+                        TriggerOnAt = Stopwatch.GetTimestamp()
                         CurrentState = CameraState.WaitingForRead
                         NextActionAt = DateTime.MinValue
                         LonResyncAttempt = 0
                         LogStatus("LON accepted by reader; waiting for a label.")
 
                     Case CommandOutcome.NoResponse
+                        TriggerOnAt = Stopwatch.GetTimestamp()
                         ' A disabled trigger acknowledgement is normal on some readers.
                         ' Do not delay the read cycle with diagnostic commands.
                         CurrentState = CameraState.WaitingForRead
@@ -688,7 +686,7 @@ Public Class Form1
 
                         If LonResyncAttempt <= MaxLonResyncAttempts Then
                             CurrentState = CameraState.SynchronizingOff
-                            NextActionAt = DateTime.Now.AddMilliseconds(250)
+                            NextActionAt = DateTime.Now.AddMilliseconds(TriggerOffDelayMs)
                             LogStatus("LON not confirmed; resynchronizing OFF before retry " +
                                       LonResyncAttempt.ToString() + ".")
                         Else
@@ -710,19 +708,25 @@ Public Class Form1
         Dim upperData As String = cleanData.ToUpperInvariant()
         Dim readConfirmed As Boolean = IsValidDtm(cleanData) OrElse
             upperData = "ERROR" OrElse upperData = "4552524F52"
+        Dim transferOutcome As WebTransferOutcome = WebTransferOutcome.Dispatched
 
         Try
             If IsValidDtm(cleanData) Then
                 LogStatus("Valid DTM received: " + cleanData)
-                EnviarComoTeclado(cleanData)
+                PendingWebDtm = cleanData
+                transferOutcome = EnviarComoTeclado(cleanData)
             ElseIf upperData = "ERROR" OrElse upperData = "4552524F52" Then
                 LogStatus("Reader returned ERROR.")
             Else
                 LogStatus("Invalid reader data ignored: " + cleanData)
             End If
         Catch ex As Exception
+            transferOutcome = WebTransferOutcome.Uncertain
             LogStatus("Web transfer error: " + ex.Message)
         End Try
+
+        If transferOutcome = WebTransferOutcome.Dispatched OrElse
+           transferOutcome = WebTransferOutcome.Duplicate Then PendingWebDtm = String.Empty
 
         ' SendWait can pump UI messages. Never revive a disconnected/closed session.
         If ClosingApplication OrElse cycleGeneration <> ReaderGeneration OrElse
@@ -734,7 +738,8 @@ Public Class Form1
             StartRecovery("LOFF exception or unexpected response after reading")
         Else
             If loffOutcome = CommandOutcome.NoResponse OrElse
-               loffOutcome = CommandOutcome.ExplicitFailure Then
+               loffOutcome = CommandOutcome.ExplicitFailure OrElse
+               loffOutcome = CommandOutcome.ReadResult Then
                 LogStatus("LOFF OFF state not independently confirmed; continuing normal cycle.")
             End If
 
@@ -745,9 +750,42 @@ Public Class Form1
                 LogStatus("Reader recovery verified by completed read cycle; retry counter reset.")
             End If
 
-            ScheduleTriggerOnAfterOffDelay()
+            If transferOutcome = WebTransferOutcome.TargetUnavailable Then
+                CurrentState = CameraState.WaitingForWebTarget
+                WebRetryAt = Stopwatch.GetTimestamp()
+                LogStatus("DTM retained; waiting automatically for configured foreground web page.")
+            ElseIf transferOutcome = WebTransferOutcome.Uncertain Then
+                CurrentState = CameraState.WebTransferUncertain
+                LogStatus("WARNING: DTM retained; transfer uncertain. No automatic resend.")
+            Else
+                ScheduleTriggerOnAfterOffDelay()
+            End If
         End If
 
+    End Sub
+
+    Private Sub RetryPendingWebDtm()
+        If ClosingApplication OrElse Not ReaderConnected OrElse
+           CurrentState <> CameraState.WaitingForWebTarget OrElse
+           String.IsNullOrEmpty(PendingWebDtm) OrElse TransferInProgress Then Return
+
+        Dim generation As Integer = ReaderGeneration
+        Dim outcome As WebTransferOutcome
+        Try
+            outcome = EnviarComoTeclado(PendingWebDtm)
+        Catch ex As Exception
+            LogStatus("Pending DTM transfer error: " & ex.Message)
+            outcome = WebTransferOutcome.Uncertain
+        End Try
+        If ClosingApplication OrElse generation <> ReaderGeneration Then Return
+        Select Case outcome
+            Case WebTransferOutcome.Dispatched, WebTransferOutcome.Duplicate
+                PendingWebDtm = String.Empty
+                ScheduleTriggerOnAfterOffDelay()
+            Case WebTransferOutcome.Uncertain
+                CurrentState = CameraState.WebTransferUncertain
+                LogStatus("WARNING: pending DTM transfer uncertain; no automatic resend.")
+        End Select
     End Sub
 
     Private Sub WorkerFaultReported(message As String)
@@ -775,6 +813,7 @@ Public Class Form1
     Private Sub ScheduleTriggerOnAfterOffDelay()
 
         CurrentState = CameraState.WaitingOffDelay
+        TriggerOffAt = Stopwatch.GetTimestamp()
         NextActionAt = DateTime.Now.AddMilliseconds(TriggerOffDelayMs)
 
         LogStatus(
@@ -817,8 +856,16 @@ Public Class Form1
         End If
 
         If normalized = "4552" OrElse
-           normalized = "NG" OrElse normalized = "ER" Then
+           normalized = "NG" OrElse normalized = "ER" OrElse
+           normalized.StartsWith("ER,LON,", StringComparison.Ordinal) OrElse
+           normalized.StartsWith("ER,LOFF,", StringComparison.Ordinal) Then
             Return CommandOutcome.ExplicitFailure
+        End If
+
+        If normalized = "ERROR" OrElse normalized = "4552524F52" OrElse
+           (IsValidDtm(response) AndAlso Not normalized.StartsWith("OK,", StringComparison.Ordinal) AndAlso
+            Not normalized.StartsWith("ER,", StringComparison.Ordinal)) Then
+            Return CommandOutcome.ReadResult
         End If
 
         ' Unexpected text is NOT a successful acknowledgement.
@@ -882,6 +929,7 @@ Public Class Form1
 
         If ClosingApplication Then Return
 
+        StopLiveview()
         RecoveryAttempt += 1
         CurrentState = CameraState.Recovering
         ReaderConnected = False
@@ -918,6 +966,7 @@ Public Class Form1
             readerIp = comboBox1.SelectedItem.ToString().Trim()
         End If
 
+        ActiveReaderIp = readerIp
         CurrentState = CameraState.Connecting
         CommandInProgress = False
         ReaderConnected = False
@@ -1021,7 +1070,9 @@ Public Class Form1
                                      expectedProcessId As UInteger,
                                      generation As Integer) As Boolean
         If ClosingApplication OrElse generation <> ReaderGeneration OrElse
-           Not ReaderConnected OrElse CurrentState <> CameraState.ProcessingRead Then Return False
+           Not ReaderConnected OrElse
+           (CurrentState <> CameraState.ProcessingRead AndAlso
+            CurrentState <> CameraState.WaitingForWebTarget) Then Return False
 
         Dim currentWindow As IntPtr
         Dim currentProcessId As UInteger
@@ -1037,20 +1088,19 @@ Public Class Form1
         Return True
     End Function
 
-    Public Sub EnviarComoTeclado(valorKeyence As String)
+    Private Function EnviarComoTeclado(valorKeyence As String) As WebTransferOutcome
 
-        If String.IsNullOrWhiteSpace(valorKeyence) OrElse TransferInProgress Then Return
+        If String.IsNullOrWhiteSpace(valorKeyence) OrElse TransferInProgress Then Return WebTransferOutcome.Uncertain
 
         Dim cleanValue As String = valorKeyence.Trim()
-        If cleanValue.Length < MinimumDtmLength Then Return
+        If cleanValue.Length < MinimumDtmLength Then Return WebTransferOutcome.Uncertain
 
         ' Validate the entire payload before any destructive keyboard action.
         Dim escapedValue As String = EscapeSendKeysText(cleanValue)
         Dim targetWindow As IntPtr
         Dim targetProcessId As UInteger
         If Not TryGetDtmTarget(targetWindow, targetProcessId) Then
-            LogStatus("DTM transfer blocked: configure and focus the exact destination window.")
-            Return
+            Return WebTransferOutcome.TargetUnavailable
         End If
 
         ' Suppress only rapid repeats of the last dispatched DTM to the same window.
@@ -1062,7 +1112,7 @@ Public Class Form1
            ElapsedMilliseconds(LastDtmDispatchAt) < DtmDuplicateWindowMs Then
 
             LogStatus("Rapid duplicate DTM blocked: " + cleanValue)
-            Return
+            Return WebTransferOutcome.Duplicate
         End If
 
         Dim transferGeneration As Integer = ReaderGeneration
@@ -1070,15 +1120,15 @@ Public Class Form1
         Try
             If CheckBox2.Checked Then
                 If Not SendToDtmTarget("^a", targetWindow, targetProcessId,
-                                       transferGeneration) Then Return
+                                       transferGeneration) Then Return WebTransferOutcome.Uncertain
                 If Not SendToDtmTarget("{DEL}", targetWindow, targetProcessId,
-                                       transferGeneration) Then Return
+                                       transferGeneration) Then Return WebTransferOutcome.Uncertain
             End If
 
             If Not SendToDtmTarget(escapedValue, targetWindow, targetProcessId,
-                                   transferGeneration) Then Return
+                                   transferGeneration) Then Return WebTransferOutcome.Uncertain
             If Not SendToDtmTarget("{ENTER}", targetWindow, targetProcessId,
-                                   transferGeneration) Then Return
+                                   transferGeneration) Then Return WebTransferOutcome.Uncertain
 
             ' No server acknowledgement exists with keyboard emulation.
             If Not ClosingApplication AndAlso transferGeneration = ReaderGeneration Then
@@ -1088,10 +1138,38 @@ Public Class Form1
                 LastDtmTargetProcessId = targetProcessId
                 LogStatus("DTM keystrokes dispatched; web submission not confirmed: " + cleanValue)
             End If
+            Return WebTransferOutcome.Dispatched
+        Catch ex As Exception
+            LogStatus("Web transfer uncertain: " & ex.Message)
+            Return WebTransferOutcome.Uncertain
         Finally
             TransferInProgress = False
         End Try
 
+    End Function
+
+    Private Sub StartLiveview(generation As Integer)
+        If ClosingApplication OrElse generation <> ReaderGeneration OrElse
+           Not ReaderConnected OrElse LiveviewStarted Then Return
+        Try
+            liveviewForm1.IpAddress = ActiveReaderIp
+            liveviewForm1.PullTimeSpan = 250
+            LiveviewStarted = liveviewForm1.BeginReceive()
+            LogStatus(If(LiveviewStarted, "Liveview started: ", "Liveview start returned False: ") &
+                      ActiveReaderIp)
+        Catch ex As Exception
+            LogStatus("Liveview start failed: " & ex.Message)
+        End Try
+    End Sub
+
+    Private Sub StopLiveview()
+        If Not LiveviewStarted Then Return
+        LiveviewStarted = False
+        Try
+            liveviewForm1.EndReceive()
+        Catch ex As Exception
+            SafeWriteLog("Liveview stop failed: " & ex.Message)
+        End Try
     End Sub
 
     Private Function ElapsedMilliseconds(startedAt As Long) As Double
@@ -1134,7 +1212,7 @@ Public Class Form1
                 ClosingApplication = True
                 CurrentState = CameraState.Closing
                 SearchActive = False
-                SearchGeneration += 1
+                AutoDiscoveryEnabled = False
                 InvalidateReaderGeneration()
                 ShutdownStartedAt = Stopwatch.GetTimestamp()
 
@@ -1154,20 +1232,7 @@ Public Class Form1
         CurrentState = CameraState.Closing
         Timer1.Stop()
 
-        Try
-            m_searcher.Stop()
-        Catch
-        End Try
-
-        Try
-            m_searcher.Dispose()
-        Catch
-        End Try
-
-        Try
-            liveviewForm1.EndReceive()
-        Catch
-        End Try
+        StopLiveview()
 
         Try
             liveviewForm1.Dispose()
