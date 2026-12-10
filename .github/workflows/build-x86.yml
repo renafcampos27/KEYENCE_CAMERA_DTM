@@ -13,6 +13,7 @@ on:
       - 'SDK/**'
       - 'bin/x86/AppToControlKeyenceReader/*.dll'
       - '.github/workflows/build-x86.yml'
+      - 'tests/**'
 
 permissions:
   contents: read
@@ -35,4 +36,10 @@ jobs:
           $msbuild = Join-Path $installation 'MSBuild\Current\Bin\MSBuild.exe'
           if (-not (Test-Path $msbuild)) { throw "MSBuild not found: $msbuild" }
           & $msbuild FirstStepApp.sln /t:Rebuild /p:Configuration=Release /p:Platform=x86 /p:OptionStrict=On /m:1 /nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test real trigger response classification
+        shell: pwsh
+        run: |
+          $ps32 = Join-Path $env:WINDIR 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
+          & $ps32 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/Test-TriggerResponses.ps1 -AssemblyPath (Join-Path $PWD 'bin\x86\Release\FirstStepApp.exe')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
